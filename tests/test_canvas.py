@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 
-from paperpilot.canvas import normalize, to_dot
+from paperpilot.canvas import normalize, to_dot, wrap_label
 from paperpilot.graphviz import available, layout
 
 needs_dot = pytest.mark.skipif(not available(), reason="没装 graphviz（vendor/ 里也没有）")
@@ -51,3 +51,6 @@ def test_layout_gives_geometry_for_every_element():
     assert res["nodes"]["root"]["y"] < res["nodes"]["n1"]["y"]  # rankdir=TB：根在上
     for edge in res["edges"]:                                   # 边给的是可画的贝塞尔路径
         assert edge["d"].startswith("M ") and "C " in edge["d"]
+    # 标签折行**不从词中间切**（实测截图里一片 "Piers p" / "hase in a synth"）
+    assert wrap_label("density-dependent Peierls phase") == [
+        "density-dependent", "Peierls phase"]

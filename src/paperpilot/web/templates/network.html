@@ -20,8 +20,16 @@
       <h1>{{ draft.title }}</h1>
       <div class="sub">{{ draft.note or "（无备注）" }} · {{ graph.nodes | length }} 元素 · {{ graph.edges | length }} 条连线 · 更新 {{ draft.updated_at | fmt }}</div>
     </div>
-    <div class="canvas">
-      <svg viewBox="0 0 {{ graph.width }} {{ graph.height }}" width="{{ graph.width }}" height="{{ graph.height }}">
+    <div class="zoomline">
+      <button type="button" class="zbtn" data-zoom="out" title="缩小">－</button>
+      <button type="button" class="zbtn" data-zoom="in" title="放大">＋</button>
+      <button type="button" class="zbtn" data-zoom="fit" title="整张图装进窗口">适应</button>
+      <button type="button" class="zbtn" data-zoom="one" title="原始尺寸">1:1</button>
+      <span class="zval" id="zval">—</span>
+      <span class="zhint">滚轮缩放 · 按住拖动平移 · 双击适应窗口</span>
+    </div>
+    <div class="canvas" id="gwrap">
+      <svg id="gsvg" viewBox="0 0 {{ graph.width }} {{ graph.height }}" width="{{ graph.width }}" height="{{ graph.height }}">
         <defs>
           <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5"
                   markerWidth="7" markerHeight="7" orient="auto-start-reverse">
@@ -63,6 +71,100 @@
     </div>
   </div>
 </div>
+<script>
+/* 大图要能看：滚轮缩放（对着指针缩放，不是对着屏幕中心）、按住拖动平移、双击适应窗口。
+   纯原生，不引任何库。变换作用在 <svg> 元素上——它是矢量的，放大不糊；
+   而**布局坐标一个都不用改**（Graphviz 算好的几何照旧，缩放只是视口的事）。 */
+(function () {
+  var wrap = document.getElementById('gwrap');
+  var svg = document.getElementById('gsvg');
+  if (!wrap || !svg) return;
+  var readout = document.getElementById('zval');
+  var W = {{ graph.width }}, H = {{ graph.height }};
+  var MIN = 0.06, MAX = 6, s = 1, x = 0, y = 0, touched = false;
+
+  function apply() {
+    svg.style.transform = 'translate(' + x.toFixed(2) + 'px,' + y.toFixed(2)
+      + 'px) scale(' + s.toFixed(4) + ')';
+    if (readout) readout.textContent = Math.round(s * 100) + '%';
+  }
+
+  function fit() {
+    var cw = wrap.clientWidth - 24, ch = wrap.clientHeight - 24;
+    if (cw <= 0 || ch <= 0 || !W || !H) return;
+    s = Math.max(MIN, Math.min(cw / W, ch / H, 1.6));
+    x = (wrap.clientWidth - W * s) / 2;
+    y = (wrap.clientHeight - H * s) / 2;
+    apply();
+  }
+
+  function snap(px, py, k) {                      // 以 (px,py) 为锚点缩放
+    var ns = Math.min(MAX, Math.max(MIN, s * k));
+    if (ns === s) return;
+    x = px - (px - x) * (ns / s);
+    y = py - (py - y) * (ns / s);
+    s = ns;
+    apply();
+  }
+
+  function center(k) { snap(wrap.clientWidth / 2, wrap.clientHeight / 2, k); }
+
+  function actual() {                             // 1:1，仍然居中
+    s = 1;
+    x = (wrap.clientWidth - W) / 2;
+    y = (wrap.clientHeight - H) / 2;
+    apply();
+  }
+
+  wrap.addEventListener('wheel', function (e) {
+    e.preventDefault();
+    touched = true;
+    var box = wrap.getBoundingClientRect();
+    var step = e.deltaMode === 1 ? e.deltaY * 0.05 : e.deltaY * 0.0015;
+    snap(e.clientX - box.left, e.clientY - box.top, Math.exp(-step));
+  }, { passive: false });
+
+  var drag = null, moved = 0;
+  wrap.addEventListener('pointerdown', function (e) {
+    if (e.button !== 0) return;
+    drag = { dx: e.clientX - x, dy: e.clientY - y, px: e.clientX, py: e.clientY };
+    moved = 0;
+    wrap.classList.add('dragging');
+  });
+  window.addEventListener('pointermove', function (e) {
+    if (!drag) return;
+    touched = true;
+    moved = Math.max(moved, Math.abs(e.clientX - drag.px) + Math.abs(e.clientY - drag.py));
+    x = e.clientX - drag.dx;
+    y = e.clientY - drag.dy;
+    apply();
+  });
+  window.addEventListener('pointerup', function () {
+    if (!drag) return;
+    drag = null;
+    wrap.classList.remove('dragging');
+  });
+  // 拖过就别当成点击（否则松开手会顺带打开论文页）
+  wrap.addEventListener('click', function (e) {
+    if (moved > 4) { e.preventDefault(); e.stopPropagation(); moved = 0; }
+  }, true);
+
+  wrap.addEventListener('dblclick', function (e) { e.preventDefault(); fit(); });
+
+  [].forEach.call(document.querySelectorAll('[data-zoom]'), function (btn) {
+    btn.addEventListener('click', function () {
+      var act = btn.getAttribute('data-zoom');
+      if (act === 'in') { touched = true; center(1.25); }
+      else if (act === 'out') { touched = true; center(1 / 1.25); }
+      else if (act === 'one') { touched = true; actual(); }
+      else fit();
+    });
+  });
+
+  requestAnimationFrame(fit);
+  window.addEventListener('resize', function () { if (!touched) fit(); });
+})();
+</script>
 {% endif %}
 {% endblock %}
 {% block foot %}{{ graph.edges | length }} 条关系{% endblock %}

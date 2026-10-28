@@ -54,6 +54,22 @@ def _normalize_linear(payload: dict, repo: Repo) -> dict:
     return {"entries": out}
 
 
+def _clip(text: str, limit: int = 80) -> str:
+    """按**词**截断长标签，别把词切一半（``coupling`` 变 ``coup`` 这种）。
+
+    论文标题从库里回填时常常超过一行宽，硬截会在词中间断，页面上就是半个单词。
+    退到最后一个空白再补省略号；中文没有空白时按字截。
+    """
+    text = str(text or "").strip()
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    space = cut.rfind(" ")
+    if space > limit * 0.5:
+        cut = cut[:space]
+    return cut.rstrip(" ,.;:，。；：、") + "…"
+
+
 def _normalize_network(payload: dict, repo: Repo) -> dict:
     """网络草稿 = **自由画布**：不是只有论文，也不是只有引文。
 
@@ -78,14 +94,14 @@ def _normalize_network(payload: dict, repo: Repo) -> dict:
             raise DraftError(f"{nid} 在 nodes 里出现了两次")
         kind = str(raw.get("kind") or ("paper" if aid else "text")).strip().lower()
         # 论文节点的 label 可以省：**代码从库里补标题**，AI 不必手抄（省 token 也省出错）
-        label = str(raw.get("label") or "")[:80]
+        label = _clip(raw.get("label") or "")
         if kind == "paper":
             if not aid:
                 raise DraftError(f"nodes[{index}] 是 paper 但没给 arxiv_id")
             paper = repo.paper(aid)
             if paper is None:
                 raise DraftError(f"{aid} 不在库里：先把它拉进库再画网络")
-            label = label or str(paper.get("title") or aid)[:80]
+            label = label or _clip(paper.get("title") or aid)
         elif not label:
             raise DraftError(f"nodes[{index}]（{kind}）缺 label：文字元素得先有字")
         present.add(nid)
@@ -125,7 +141,7 @@ def _normalize_network(payload: dict, repo: Repo) -> dict:
         if src not in present or dst not in present:
             raise DraftError(f"edges[{index}] 的端点没在 nodes 里：{src} -> {dst}")
         edge: dict = {"src": src, "dst": dst}
-        label = str(raw.get("label") or raw.get("note") or "")[:120]
+        label = _clip(raw.get("label") or raw.get("note"), 120)
         if label:
             edge["label"] = label
         style = str(raw.get("style") or "").strip()

@@ -92,23 +92,51 @@ class CanvasEdge:
     constraint: bool = True                # False ⇒ 这条线不参与分层（跨层长线用）
 
 
+#: 折行时的切分粒度：**拉丁词整块**、空白整块、其余（汉字/标点）一字一块。
+#: 为什么要分词：按字数平均切会把 ``density-dependent`` 切成 ``densi`` + ``ty-…``，
+#: 英文标签读起来像断码（实测截图里一片 ``Piers p`` / ``hase in a synth``）。
+_WORD = re.compile(r"[0-9A-Za-z][0-9A-Za-z\-'\u2019._,;/:]*|\s+|.", re.S)
+
+
+def _cells(text: str) -> float:
+    return sum(2.0 if _is_wide(ch) else 1.0 for ch in text)
+
+
 def wrap_label(text: str, width: float = _LABEL_WRAP) -> list[str]:
     """把一句话折成若干行（CJK 算两格）。**页面与 DOT 共用**：量出来的宽度必须等于
-    画出来的宽度，否则框和字对不上（长标签会溢出框）。"""
+    画出来的宽度，否则框和字对不上（长标签会溢出框）。
+
+    拉丁词不从中间断开（除非那个词本身比一整行还宽）；汉字没有空格，逐字排。
+    """
     out: list[str] = []
     for raw in (text or "").split("\n"):
         if not raw:
             out.append("")
             continue
-        cur, cur_w = "", 0.0
-        for ch in raw:
-            cell = 2.0 if _is_wide(ch) else 1.0
-            if cur_w + cell > width and cur:
-                out.append(cur)
-                cur, cur_w = "", 0.0
-            cur += ch
-            cur_w += cell
-        out.append(cur)
+        line, used = "", 0.0
+        for token in _WORD.findall(raw):
+            if token.isspace():
+                if line:                       # 空格只在行内保留，行尾由 rstrip 去掉
+                    line += " "
+                    used += 1.0
+                continue
+            width_of = _cells(token)
+            if used + width_of > width and line.strip():
+                out.append(line.rstrip())
+                line, used = "", 0.0
+            if width_of > width:               # 词本身比一行还宽：只能硬切
+                for ch in token:
+                    one = _cells(ch)
+                    if used + one > width and line:
+                        out.append(line.rstrip())
+                        line, used = "", 0.0
+                    line += ch
+                    used += one
+            else:
+                line += token
+                used += width_of
+        if line.strip() or not out:
+            out.append(line.rstrip())
     return out or [""]
 
 
