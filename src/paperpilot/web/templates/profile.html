@@ -12,7 +12,7 @@
   <div class="stat"><b>{{ view.keys_total.category }} / {{ view.keys_total.term }} / {{ view.keys_total.author }}</b><span>分类 / 词面 / 作者</span></div>
   <div class="stat"><b>{{ view.entropy.category }}</b><span>分类熵（茧房哨兵）</span></div>
   <div class="stat"><b>{{ view.anchors | length }}</b><span>锚点</span></div>
-  <div class="stat"><b>{{ view.signals.get("behavior", 0) }}</b><span>信号学出来的键</span></div>
+  <div class="stat"><b>{{ view.key_sources.get("behavior", 0) }}</b><span>信号学出来的键</span></div>
 </div>
 
 {% for dim in ["category", "term", "author"] %}

@@ -256,10 +256,15 @@ def recompute_profile(repo: Repo, signal_weights: dict[str, float]) -> dict:
         features = paper_features(paper, repo.card(paper["id"]))
         # 特征不是等价的：主分类说明"这篇属于哪个领域"，副分类只是"也沾一点"，
         # 作者是品味（噪声更大）。三档系数，与打分侧的假设保持一致。
+        # ⚠ 但**一篇论文对分类维的总投放必须恒等于 weight**：挂 4 个分类的论文原来白拿
+        # 1.0 + 0.6×3 = 2.8 倍（实测：一篇 Dirac spin liquid 同时把 str-el / quant-gas /
+        # quant-ph / mes-hall 各抬一笔，等于"分类标得越多越占便宜"）。这里按系数归一化
+        # 分摊——形状（主 > 副）不变，总量不变。
         primary = features.get("primary") or ""
-        for key in features["category"]:
-            _bump(("category", key), weight * (1.0 if key == primary else 0.6),
-                  signal["ts"])
+        coefs = {key: (1.0 if key == primary else 0.6) for key in features["category"]}
+        spread = sum(coefs.values()) or 1.0
+        for key, coef in coefs.items():
+            _bump(("category", key), weight * coef / spread, signal["ts"])
         for key in features["term"]:
             _bump(("term", key), weight, signal["ts"])
         for key in features["author"]:
@@ -274,8 +279,22 @@ def recompute_profile(repo: Repo, signal_weights: dict[str, float]) -> dict:
             " w=excluded.w, hits=excluded.hits, updated_at=excluded.updated_at",
             (dim, key, value, "behavior", hits[(dim, key)], last_ts.get((dim, key), now)))
     repo.conn.commit()
+    # 记下"这本账已经重放到第几条"：读侧据此判断要不要再算（见 ensure_profile）
+    repo.set_setting("profile.built_seq", str(signals[-1]["seq"] if signals else 0))
     return {"signals": len(signals), "keys": len(weights),
             "missing_papers": sorted(set(missing))}
+
+
+def ensure_profile(repo: Repo, signal_weights: dict[str, float]) -> dict | None:
+    """**读画像前对账**：账本里有新信号就先重建一次，返回统计；没有就返回 None。
+
+    为什么不是"每次读都重建"：全量重放是 O(信号数)，而读画像（翻页、评分、采样）
+    的频率远高于写信号。这里拿账本最后一条信号的 seq 当脏标记——seq 没涨就直接返回，
+    所以同一批反馈无论被读多少次，只会重建一次。
+    """
+    if repo.last_signal_seq() <= int(repo.setting("profile.built_seq", "0") or 0):
+        return None
+    return recompute_profile(repo, signal_weights)
 
 
 def set_anchor(repo: Repo, *, dimension: str, key: str, weight: float) -> None:
@@ -303,8 +322,9 @@ def profile_view(repo: Repo, settings, *, top: int = 12) -> dict:
     `pct` 是**该维内相对最大值**的百分比（不是占全部权重的比例）——条形图要看的是
     "这一维里谁比谁强多少"，跨维比长度没有意义（作者维的总量天然比分类维大得多）。
     """
+    ensure_profile(repo, settings.signal_weights)
     snap = profile_snapshot(repo, settings.half_life_days)
-    view: dict = {"dimensions": {}, "entropy": {}, "signals": {}, "anchors": [],
+    view: dict = {"dimensions": {}, "entropy": {}, "anchors": [],
                   "keys_total": {}, "half_life_days": settings.half_life_days}
     for dim, entries in snap.items():
         positive = [(k, v) for k, v in entries.items() if v["w"] > 0]
@@ -334,7 +354,9 @@ def profile_view(repo: Repo, settings, *, top: int = 12) -> dict:
                        for r in rows]
     counts = repo.conn.execute(
         "SELECT source, COUNT(*) c FROM profile_weights GROUP BY source").fetchall()
-    view["signals"] = {r["source"]: r["c"] for r in counts}
+    # ⚠ 这数的是**权重键按来源分组**，不是信号条数（信号条数看 signal_counts）。
+    # 原来叫 signals，读起来像"有 495 条信号"，实测把人骗过一次。
+    view["key_sources"] = {r["source"]: r["c"] for r in counts}
     view["signal_counts"] = {
         r["op"].split(":", 1)[1]: r["c"] for r in repo.conn.execute(
             "SELECT op, COUNT(*) c FROM events WHERE op LIKE 'signal:%' GROUP BY op").fetchall()}

@@ -167,6 +167,7 @@ def build_tools(ctx: Context, software, *, policy=None, side: str = "ai") -> Too
 
     def _score(arxiv_ids: str = "", days: int = 7, limit: int = 50,
                windows: str = "", offset: int = 0) -> dict:
+        scoring.ensure_profile(repo, settings.signal_weights)   # 打分前先对账
         if arxiv_ids.strip():
             ids = [part.strip() for part in arxiv_ids.replace("，", ",").split(",")
                    if part.strip()]
@@ -206,6 +207,7 @@ def build_tools(ctx: Context, software, *, policy=None, side: str = "ai") -> Too
         if exclude_recent_drafts:
             seen = repo.recent_draft_ids(days=settings.recent_draft_days)
             papers = [p for p in papers if p["arxiv_id"] not in seen]
+        scoring.ensure_profile(repo, settings.signal_weights)   # 采样前先对账
         snapshot = scoring.profile_snapshot(repo, settings.half_life_days)
         top = set(sorted(((k, v["w"]) for k, v in snapshot["category"].items() if v["w"] > 0),
                          key=lambda kv: -kv[1])[:max(3, settings.default_regions_n)])

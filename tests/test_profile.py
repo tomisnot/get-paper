@@ -3,23 +3,43 @@ from __future__ import annotations
 from paperpilot import db, scoring
 
 
-def test_recompute_turns_signals_into_weights(ctx):
+def test_reading_profile_absorbs_new_signals_once(ctx):
+    """**读画像自动对账**，而且只算一次。
+
+    这条钉三件事：
+    1. 记了信号、没手动 `recompute_weights`，**读**的时候画像也得是新的
+       （用户点完反馈去看画像，不能还是旧数）；
+    2. 脏标记用账本 seq，所以连读两次只重建一次（否则页面刷新就等于全量重放）；
+    3. 一篇文章挂多个分类时，它对分类维的**总投放恒等于权重**——不能被分类数放大
+       （实测：4 分类的论文白拿 2.8 倍）。
+    """
     repo = ctx.repo
     paper = repo.upsert_papers([{
         "arxiv_id": "2610.00010", "title": "Neutral atom transport in optical tweezers",
-        "authors": ["Alice"], "categories": ["quant-ph", "physics.atom-ph"],
+        "authors": ["Alice"],
+        "categories": ["quant-ph", "physics.atom-ph", "cond-mat.quant-gas"],
         "primary_category": "quant-ph"}], found_by="test")
     assert paper["new"] == 1
     repo.write_card("2610.00010", {"tldr": "t", "terms": ["neutral atom", "optical tweezer"]})
     repo.record(actor="human", op="signal:star", target="2610.00010", after={})
     repo.record(actor="human", op="signal:view", target="2610.00010", after={})
 
-    stats = scoring.recompute_profile(repo, ctx.settings.signal_weights)
-    assert stats["signals"] == 2
+    weights = ctx.settings.signal_weights
+    assert scoring.ensure_profile(repo, weights) is not None      # 第一次读：重建
+    assert scoring.ensure_profile(repo, weights) is None          # 第二次读：seq 没涨，跳过
+
     snapshot = scoring.profile_snapshot(repo, ctx.settings.half_life_days)
     assert snapshot["category"]["quant-ph"]["w"] > 0
     assert "neutral atom" in snapshot["term"]
     assert snapshot["author"]["Alice"]["hits"] == 2
+
+    # 2 条信号（star 0.8 + view 0.3）对分类维的总额 = 主分类 1/2.2 + 副分类各 0.6/2.2
+    total = sum(v["w_raw"] for v in snapshot["category"].values())
+    assert abs(total - 1.1) < 1e-6
+    assert snapshot["category"]["quant-ph"]["w_raw"] > snapshot["category"]["physics.atom-ph"]["w_raw"]
+
+    repo.record(actor="human", op="signal:download", target="2610.00010", after={})
+    assert scoring.ensure_profile(repo, weights) is not None      # 新信号 ⇒ 再算一次
 
 
 def test_decay_is_read_side(ctx):

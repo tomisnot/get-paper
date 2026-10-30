@@ -108,6 +108,7 @@ def build_commands(ctx: Context, software) -> list[str]:
         if explicit.strip():
             return [part.strip() for part in explicit.replace("，", ",").split(",")
                     if part.strip()]
+        scoring.ensure_profile(repo, settings.signal_weights)   # 选领域前先对账
         snapshot = scoring.profile_snapshot(repo, settings.half_life_days)
         ranked = sorted(((k, v["w"]) for k, v in snapshot["category"].items() if v["w"] > 0),
                         key=lambda kv: -kv[1])

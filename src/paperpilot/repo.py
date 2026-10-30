@@ -414,9 +414,19 @@ class Repo:
 
     def signal_events(self) -> list[dict]:
         rows = self.conn.execute(
-            "SELECT ts, target, op FROM events WHERE op LIKE 'signal:%' ORDER BY seq").fetchall()
-        return [{"ts": r["ts"], "target": r["target"], "signal": r["op"].split(":", 1)[1]}
-                for r in rows]
+            "SELECT seq, ts, target, op FROM events WHERE op LIKE 'signal:%'"
+            " ORDER BY seq").fetchall()
+        return [{"seq": int(r["seq"]), "ts": r["ts"], "target": r["target"],
+                 "signal": r["op"].split(":", 1)[1]} for r in rows]
+
+    def last_signal_seq(self) -> int:
+        """账本里最后一条兴趣信号的 seq（0＝还没有信号）。
+
+        画像重建拿它当**脏标记**：读画像前比一下，seq 没涨就不用重放整本账。
+        """
+        row = self.conn.execute(
+            "SELECT MAX(seq) AS s FROM events WHERE op LIKE 'signal:%'").fetchone()
+        return int(row["s"] or 0)
 
     def log_scan(self, *, actor: str, payload: dict) -> int:
         return self.record(op="scan", target="papers", after=payload, actor=actor)
