@@ -31,7 +31,7 @@
   <section class="card">
     <h2>AI 卡{% if not paper.has_card %}<span class="badge warn">无卡</span>{% endif %}</h2>
     {% if paper.card %}
-      {% if paper.card.tldr %}<div class="tldr">{{ paper.card.tldr }}</div>{% endif %}
+      {% if paper.card.tldr %}<div class="tldr">{{ paper.card.tldr | md }}</div>{% endif %}
       {% for label, key in [("问题", "problem"), ("方法", "method"), ("结论", "results"), ("贡献", "novelty")] %}
         {% if paper.card[key] %}<div class="kv"><b>{{ label }}</b>{{ paper.card[key] }}</div>{% endif %}
       {% endfor %}

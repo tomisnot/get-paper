@@ -29,9 +29,9 @@
         {{ (item.paper.authors or [])[:4] | join(", ") }}{% if (item.paper.authors or []) | length > 4 %} 等{% endif %}
         · {{ item.paper.primary_category }} · {{ (item.paper.published_at or "")[:10] }}
       </div>
-      {% if item.why %}<div class="why">为什么：{{ item.why }}</div>{% endif %}
+      {% if item.why %}<div class="why">为什么：{{ item.why | md }}</div>{% endif %}
       {% if item.card %}
-        {% if item.card.tldr %}<div class="tldr">{{ item.card.tldr }}</div>{% endif %}
+        {% if item.card.tldr %}<div class="tldr">{{ item.card.tldr | md }}</div>{% endif %}
         {% if item.card.terms %}<div class="terms">{% for t in item.card.terms %}<span class="chip">{{ t }}</span>{% endfor %}</div>{% endif %}
       {% else %}
         <div class="muted">还没建卡：说明这篇只登记了元数据，没人读过摘要。</div>

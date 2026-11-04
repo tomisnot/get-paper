@@ -17,10 +17,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import re
+
 from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from markupsafe import Markup, escape
 
 from .. import canvas, drafts as draft_lib, graphviz, scoring
 from ..mecha_adapter import config as config_mod
@@ -35,10 +38,28 @@ def _fmt(ts: str) -> str:
     return (ts or "")[:16]
 
 
+_BOLD = re.compile(r"\*\*(.+?)\*\*")
+_CODE = re.compile(r"`([^`]+)`")
+
+
+def _md(text) -> Markup:
+    """卡片与条目里的**行内标记**：只认加粗与行内码，先转义再替换。
+
+    为什么非有这个不可：AI 写卡片天然会写 ``**关键结论**``，那些字段存的是纯文本，
+    直接印出来就是满屏星号（实测日报页一片 ``**间距对输入耦合失准不敏感**``）。
+    不引 markdown 渲染器——整段排版另有去处，这里只解决"看起来像坏掉了"。
+    """
+    html = str(escape(str(text or "")))      # 先变回普通 str：Markup 上的 re.sub 会把替换串再转义一次
+    html = _BOLD.sub(r"<strong>\1</strong>", html)
+    html = _CODE.sub(r"<code>\1</code>", html)
+    return Markup(html)
+
+
 def create_app(stack: Stack) -> FastAPI:
     app = FastAPI(title="PaperPilot")
     app.mount("/static", StaticFiles(directory=str(HERE / "static")), name="static")
     TEMPLATES.env.filters["fmt"] = _fmt
+    TEMPLATES.env.filters["md"] = _md
 
     repo, settings = stack.repo, stack.settings
 
