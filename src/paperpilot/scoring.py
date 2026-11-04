@@ -16,7 +16,17 @@ from .repo import Repo, decayed
 
 #: 三个维度的贡献占比。词面提权到 0.40：它是**意图**，分类只是**领域**。
 #: 只有三个旋钮，别再加——机制一多，出问题就不知道是哪一条。
-DIMENSION_ALPHA = {"category": 0.45, "term": 0.40, "author": 0.15}
+#: 三维**不是同一种东西**，所以不按同一个加法处理（实测：分类 share 覆盖率 100%、
+#: 均值 0.77，而作者只有 2% 命中 —— 相等的 α 在概率上根本不对等）。
+#:   · 分类 = **领域先验**：抓取阶段已经按 top-N 领域筛过，再进加法就是把同一个信号算两遍；
+#:   · 词面 = **具体证据**；作者 = **稀有强证据**（命中率 2%，命中就算数）。
+CAT_PRIOR_FLOOR = 0.60     # 领域完全不沾画像 ⇒ 总分打 6 折
+BASE = 0.15                # 只在我关注领域里、但没有任何词面/作者证据时的底分
+TERM_W = 0.85
+AUTHOR_W = 0.15
+
+#: 单字词条的全库文档频率上限：超过它说明这词在几乎每篇摘要里都出现，命中等于加常数。
+SINGLE_TERM_MAX_DF = 0.08
 
 _STOP = {
     "with", "from", "that", "this", "into", "using", "based", "toward", "towards",
@@ -39,6 +49,11 @@ _GENERIC = {
     "light", "spatial", "atom", "atoms", "array", "arrays", "field", "fields",
     "control", "design", "device", "devices", "phase", "phases", "structure",
     "structures", "interaction", "interactions", "dynamic", "dynamics",
+    # 卡片散句里的口水：它们不是兴趣，是写卡时的用词（实测这些词在库里到处出现，
+    # 命中一次就等于给全库加同一个常数）。清单宁短勿长，df 兜底在下面。
+    "area", "community", "decade", "execution", "fact", "gate", "hardware",
+    "noise", "practical", "reconfigurable", "review", "transformer",
+    "chemistry", "physics",
 }
 _WORD_RE = re.compile(r"[A-Za-z][A-Za-z\-]{3,}")
 
@@ -144,17 +159,23 @@ def _norm_text(text: str) -> str:
 def score(features: dict, snapshot: dict[str, dict]) -> tuple[float, list[str]]:
     """返回 (0~1 分数, 理由列表)。
 
-    两条机制，就这两条：
-    1. **维度内除以最大值**（而不是总和）——命中头号兴趣即满分，不再被"维里键太多"摊薄；
-    2. **词面维靠短语命中**——拿画像里已有的 term 键去扫这篇的标题+摘要（纯代码，零 AI 成本），
-       不依赖"有没有写卡"，并按短语词数打折压住泛词。
+    **三个维度不是同一种东西**，所以不按同一个加法处理：
 
-    分类/作者本来就是精确匹配，不需要短语那条路。
+    - **分类＝领域先验**（乘性折扣）。抓取阶段已经按 top-N 领域筛过一遍，再进加权和就是
+      把同一个信号算两遍；而且候选池里几乎人人命中（实测 share 覆盖 100%、均值 0.77），
+      那样它占掉的每一分都是常数底。这里改成：不沾边打 6 折，沾边也不白送分。
+    - **词面＝具体证据**。画像里的短语去扫标题+摘要（纯代码、零 AI 成本），命中才加分；
+      同一个短语出现在标题里比埋在摘要里更强。单词词条也参与，但**由调用方先按全库
+      文档频率筛掉泛词**（见 `single_terms_worth_matching`）。
+    - **作者＝稀有强证据**。命中率只有 2%，一旦命中就该算数。
+
+    分数 = 领域先验 × (底分 + 词面/作者证据)。底分 `BASE` 是"只在我关注的领域里、
+    但没有任何具体证据"——不是 0（同领域仍是弱证据），但远低于命中短语。
     """
-    total = 0.0
     reasons: list[tuple[float, str]] = []
 
-    # ---- 分类 ----
+    # ---- 分类：先验（不直接进分） ----
+    prior = CAT_PRIOR_FLOOR
     dim = snapshot.get("category") or {}
     if dim:
         # 主分类满权、副分类六折：投稿主分类才说明"这篇属于哪个领域"，
@@ -166,12 +187,14 @@ def score(features: dict, snapshot: dict[str, dict]) -> tuple[float, list[str]]:
         if hits:
             hits.sort(key=lambda kv: -kv[1])
             share = min(1.0, sum(w for _, w in hits) / _max_weight(dim))
-            total += DIMENSION_ALPHA["category"] * share
+            prior += (1.0 - CAT_PRIOR_FLOOR) * share
             key, weight = hits[0]
-            reasons.append((DIMENSION_ALPHA["category"] * share,
-                            f"分类 {key}（权重 {weight:.1f}）"))
+            if prior < 0.995:
+                reasons.append((0.0, f"领域先验 ×{prior:.2f}（分类 {key} 权重 {weight:.1f}）"))
+    prior = min(1.0, max(CAT_PRIOR_FLOOR, prior))
 
     # ---- 词面：画像里的短语 × 这篇的文字 ----
+    evidence = 0.0                      # 0~1，词面 + 作者，加权后
     dim = snapshot.get("term") or {}
     text = features.get("text") or ""
     title_text = _norm_text(features.get("title", ""))
@@ -183,21 +206,18 @@ def score(features: dict, snapshot: dict[str, dict]) -> tuple[float, list[str]]:
             if value["w"] <= 0:
                 continue
             needle = _norm_text(key)
-            # 单词键不参与短语命中：卡里学出来的 "quantum"/"arrays" 这种泛词会在
-            # 几乎每篇摘要里出现，命中它等于给全库加同一个常数——噪音，不是信号。
-            if len(needle.split()) < 2:
+            if not needle or needle not in text:
                 continue
-            if needle and needle in text:
-                in_title = needle in title_text
-                # 同一个短语，写进标题比埋在摘要里更能说明"这篇就是讲这个"
-                weight = value["w"] * _phrase_factor(key) * (1.0 if in_title else 0.6)
-                hits.append((key, weight, len(needle.split()), in_title))
+            in_title = needle in title_text
+            # 同一个短语，写进标题比埋在摘要里更能说明"这篇就是讲这个"
+            weight = value["w"] * _phrase_factor(key) * (1.0 if in_title else 0.6)
+            hits.append((key, weight, len(needle.split()), in_title))
         if hits:
             hits.sort(key=lambda item: -item[1])
             share = min(1.0, sum(weight for _, weight, _, _ in hits) / max(1e-9, ceiling))
-            total += DIMENSION_ALPHA["term"] * share
+            evidence += TERM_W * share
             key, weight, words, in_title = hits[0]
-            reasons.append((DIMENSION_ALPHA["term"] * share,
+            reasons.append(((1.0 - BASE) * TERM_W * share * prior,
                             f"短语「{key}」命中{'标题' if in_title else '摘要'}"
                             f"（{words} 词，权重 {weight:.1f}）"))
 
@@ -209,18 +229,61 @@ def score(features: dict, snapshot: dict[str, dict]) -> tuple[float, list[str]]:
         if hits:
             hits.sort(key=lambda kv: -kv[1])
             share = min(1.0, sum(w for _, w in hits) / _max_weight(dim))
-            total += DIMENSION_ALPHA["author"] * share
+            evidence += AUTHOR_W * share
             key, weight = hits[0]
-            reasons.append((DIMENSION_ALPHA["author"] * share,
+            reasons.append(((1.0 - BASE) * AUTHOR_W * share * prior,
                             f"作者 {key}（权重 {weight:.1f}）"))
 
+    total = prior * (BASE + (1.0 - BASE) * min(1.0, evidence))
     reasons.sort(key=lambda item: -item[0])
     return round(min(1.0, max(0.0, total)), 4), [text for _, text in reasons[:4]]
+
+
+#: 全库文档频率的缓存：{(画像版本, 库大小): 可用的单字词条集合}
+_SINGLE_TERM_CACHE: dict[tuple[int, int], frozenset[str]] = {}
+
+
+def single_terms_worth_matching(repo: Repo, snapshot: dict[str, dict], *,
+                                max_df: float = SINGLE_TERM_MAX_DF) -> frozenset[str]:
+    """单字词条里**值得当证据用**的那些（多词短语一律保留，不在这里筛）。
+
+    卡片会学出 `Rydberg`/`QCD`/`kagome`（好用），也会学出 `area`/`fact`/`decade`
+    （垃圾）——命中后者等于给全库加同一个常数。判据只有一条：**全库文档频率**，
+    超过 `max_df` 的单字词不用。
+
+    用全库而不是候选池：这样同一篇论文在任何窗口里得分都一样（分数不随查询漂）。
+    """
+    single = [k for k, v in (snapshot.get("term") or {}).items()
+              if v["w"] > 0 and len(_norm_text(k).split()) < 2]
+    if not single:
+        return frozenset()
+    key = (repo.last_signal_seq(), repo.count_papers())
+    cached = _SINGLE_TERM_CACHE.get(key)
+    if cached is not None:
+        return cached
+    papers = repo.recent(days=3650, limit=50000)
+    texts = [_norm_text(f"{p.get('title') or ''} {p.get('abstract') or ''}") for p in papers]
+    total = max(1, len(texts))
+    allowed = set()
+    for needle_src in single:
+        if is_generic_term(needle_src):          # 泛词表先拦一道（语义垃圾在这里走）
+            continue
+        needle = _norm_text(needle_src)
+        df = sum(1 for text in texts if needle in text)
+        if df <= max_df * total:                 # df 兜底（表没列到、但一样泛滥的词）
+            allowed.add(needle_src)
+    result = frozenset(allowed)
+    _SINGLE_TERM_CACHE[key] = result
+    return result
 
 
 def rank(repo: Repo, papers: list[dict], half_life_days: float) -> list[dict]:
     """给一批论文打分并降序。返回 [{paper, score, why}]。"""
     snapshot = profile_snapshot(repo, half_life_days)
+    allowed = single_terms_worth_matching(repo, snapshot)
+    snapshot["term"] = {
+        key: value for key, value in (snapshot.get("term") or {}).items()
+        if len(_norm_text(key).split()) >= 2 or key in allowed}
     cards = repo.cards_of([p["arxiv_id"] for p in papers])
     out = []
     for paper in papers:
@@ -298,7 +361,7 @@ def ensure_profile(repo: Repo, signal_weights: dict[str, float]) -> dict | None:
 
 
 def set_anchor(repo: Repo, *, dimension: str, key: str, weight: float) -> None:
-    if dimension not in DIMENSION_ALPHA:
+    if dimension not in ("category", "term", "author"):
         raise ValueError(f"未知维度 {dimension!r}")
     repo.conn.execute(
         "INSERT INTO profile_weights (kind, key, w, source, hits, updated_at)"

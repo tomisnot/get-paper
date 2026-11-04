@@ -76,26 +76,45 @@ def test_phrase_hit_scores_paper_without_card(ctx, paper):
     assert any("短语" in reason for reason in why)
 
 
-def test_single_word_keys_do_not_phrase_match(ctx, paper):
-    """卡里学出来的 "quantum" 这类单字泛词不参与命中，否则等于给全库加常数。"""
+def test_single_word_keys_are_filtered_by_library_df(ctx, paper):
+    """单字词条**能参与**打分，但先在 rank 里按全库文档频率筛一遍。
+
+    `Rydberg` 该留（稀有、有区分力），`quantum` 该走（几乎每篇都有，命中等于加常数）。
+    这一条钉的是"筛选发生在 rank 这一层"，而不是原来的"一刀切不许单字"。
+    """
     repo = ctx.repo
     paper("2610.06020", title="A quantum device", authors=["Nobody"])
+    paper("2610.06021", title="Another quantum thing")
     scoring.set_anchor(repo, dimension="term", key="quantum", weight=9.0)
     snapshot = scoring.profile_snapshot(repo, ctx.settings.half_life_days)
-    _, why = scoring.score(scoring.paper_features(repo.paper("2610.06020"), None),
-                           snapshot)
-    assert not any("短语" in reason for reason in why)
+    assert "quantum" not in scoring.single_terms_worth_matching(repo, snapshot)
+    ranked = scoring.rank(repo, [repo.paper("2610.06020")],
+                          ctx.settings.half_life_days)
+    assert not any("短语" in reason for reason in ranked[0]["why"])
 
 
-def test_category_is_normalized_by_max_not_sum(ctx, paper):
-    """命中头号分类就该拿满该维的 α，不再被"维里键太多"摊薄。"""
+def test_category_is_a_prior_not_a_score(ctx, paper):
+    """分类**只做领域先验**：命中头号分类本身拿不到分，只是不打折。
+
+    为什么这么改：抓取阶段已经按 top-N 领域筛过一遍，而且候选池里几乎人人命中分类
+    （实测 share 覆盖 100%、均值 0.77），把它算进加权和就是给全池加常数底。
+    现在"在关注领域里但没有具体证据"只拿到 BASE，"命中短语"才显著更高。
+    """
     repo = ctx.repo
-    paper("2610.06030", categories=["quant-ph"])
+    paper("2610.06030", categories=["quant-ph"], title="A quantum device")
+    paper("2610.06031", categories=["quant-ph"], title="Neutral atom transport in tweezers")
     scoring.set_anchor(repo, dimension="category", key="quant-ph", weight=10.0)
     for index in range(5):
         scoring.set_anchor(repo, dimension="category", key=f"other-{index}", weight=1.0)
     snapshot = scoring.profile_snapshot(repo, ctx.settings.half_life_days)
     value, why = scoring.score(scoring.paper_features(repo.paper("2610.06030"), None),
                                snapshot)
-    assert abs(value - scoring.DIMENSION_ALPHA["category"]) < 1e-6
-    assert any("分类 quant-ph" in reason for reason in why)
+    assert abs(value - scoring.BASE) < 1e-6          # 只有分类：不白送分，留底分
+    assert not any("分类 quant-ph（权重" in reason for reason in why)
+
+    scoring.set_anchor(repo, dimension="term", key="neutral atom transport", weight=5.0)
+    snapshot = scoring.profile_snapshot(repo, ctx.settings.half_life_days)
+    hit, why2 = scoring.score(scoring.paper_features(repo.paper("2610.06031"), None),
+                              snapshot)
+    assert hit > 3 * value                           # 命中短语明显高于只有领域
+    assert any("短语" in reason for reason in why2)
