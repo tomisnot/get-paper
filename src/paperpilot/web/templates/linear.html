@@ -21,7 +21,7 @@
     {% endif %}
     <article class="card{{ ' dim' if not item.card else '' }}">
       <div class="title">
-        <a href="/papers/{{ item.paper.arxiv_id }}?next=/">{{ item.paper.title or item.paper.arxiv_id }}</a>
+        <a href="/papers/{{ item.paper.arxiv_id }}?next=/">{{ (item.paper.title or item.paper.arxiv_id) | tex }}</a>
         {% if not item.card %}<span class="badge warn">无卡</span>{% endif %}
         {% if item.starred %}<span class="badge star">已收藏</span>{% endif %}
       </div>

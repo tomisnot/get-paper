@@ -2,7 +2,7 @@
 {% block title %}{{ paper.title or paper.arxiv_id }} · PaperPilot{% endblock %}
 {% block content %}
 <div class="pagehead">
-  <h1>{{ paper.title or paper.arxiv_id }}</h1>
+  <h1>{{ (paper.title or paper.arxiv_id) | tex }}</h1>
   <div class="sub">
     {{ paper.arxiv_id }}{% if paper.version %} (v{{ paper.version }}){% endif %}
     · {{ (paper.authors or []) | join(", ") if paper.authors else "未知作者" }}

@@ -42,6 +42,35 @@ _BOLD = re.compile(r"\*\*(.+?)\*\*")
 _CODE = re.compile(r"`([^`]+)`")
 
 
+_SUB = str.maketrans("0123456789+-", "₀₁₂₃₄₅₆₇₈₉₊₋")
+_SUP = str.maketrans("0123456789+-", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻")
+_TEX_MATH = re.compile(r"\$([^$]{1,80})\$")
+_TEX_SCRIPT = re.compile(r"[_^]\{?([0-9+\-])\}?")
+_TEX_CMD = re.compile(r"\\([a-zA-Z]+)")
+#: 标题里真正会出现的几个符号（其余命令一律丢掉——标题不是正文，渲染不了也别露源码）
+_TEX_SYMBOLS = {"rightarrow": "→", "to": "→", "times": "×", "pm": "±", "approx": "≈",
+                "sim": "∼", "lesssim": "≲", "gtrsim": "≳", "cdot": "·", "langle": "⟨",
+                "rangle": "⟩", "pi": "π", "nu": "ν", "Delta": "Δ", "mu": "μ"}
+
+
+def _tex(text) -> Markup:
+    """论文标题里的行内 TeX：**只做最省的一层**——去掉 `$`，把数字下标/上标换成 Unicode。
+
+    arXiv 标题里 `Twisted MoTe$_2$` 这类写法很常见，原样印出来就是标题里挂着美元符号和
+    下划线（实测日报页头条就是这样）。真正的公式渲染要 KaTeX，那是另一个量级的依赖；
+    这里只解决"看起来像坏掉了"。
+    """
+    def one(match: re.Match) -> str:
+        body = _TEX_SCRIPT.sub(
+            lambda m: (m.group(1).translate(_SUB) if m.group(0)[0] == "_"
+                       else m.group(1).translate(_SUP)), match.group(1))
+        body = _TEX_CMD.sub(lambda m: _TEX_SYMBOLS.get(m.group(1), ""), body)
+        body = re.sub(r"[{}]", "", body)                  # 兜底：别把花括号漏到标题上
+        return re.sub(r"\\[,;! ]", " ", body).replace("\\", " ")
+    text = _TEX_MATH.sub(one, str(text or ""))
+    return Markup(escape(text.replace("$", "")))
+
+
 def _md(text) -> Markup:
     """卡片与条目里的**行内标记**：只认加粗与行内码，先转义再替换。
 
@@ -60,6 +89,7 @@ def create_app(stack: Stack) -> FastAPI:
     app.mount("/static", StaticFiles(directory=str(HERE / "static")), name="static")
     TEMPLATES.env.filters["fmt"] = _fmt
     TEMPLATES.env.filters["md"] = _md
+    TEMPLATES.env.filters["tex"] = _tex
 
     repo, settings = stack.repo, stack.settings
 
