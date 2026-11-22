@@ -220,6 +220,55 @@ def html_figures(raw: bytes, *, limit: int = 20) -> list[dict]:
     return out
 
 
+
+
+def pdf_figure_pages(raw: bytes, *, max_pages: int = 10) -> list[dict]:
+    """PDF 里带 Figure/FIG. 的页（用于 HTML 只有 SVG、没有位图时兜底）。"""
+    from pypdf import PdfReader
+
+    try:
+        reader = PdfReader(io.BytesIO(raw))
+        pages = list(reader.pages)
+    except Exception:
+        return []
+    out: list[dict] = []
+    for index, page in enumerate(pages):
+        try:
+            text = page.extract_text() or ""
+        except Exception:
+            text = ""
+        match = re.search(r"(?:FIG\.|Figure)\s*(\d+)", text, re.I)
+        if not match:
+            continue
+        caption = normalize_text(text[match.start():match.start() + 700])
+        out.append({"page": index + 1, "figure": int(match.group(1)),
+                    "caption": caption})
+        if len(out) >= max_pages:
+            break
+    return out
+
+
+def render_pdf_page(pdf: bytes, page: int, *, dpi: int = 110) -> bytes:
+    """用 pdftoppm 把一页渲染成 PNG（TeX Live 自带）。"""
+    import subprocess
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="gpfig_") as tmp:
+        src = Path(tmp) / "in.pdf"
+        src.write_bytes(pdf)
+        prefix = Path(tmp) / "page"
+        result = subprocess.run(
+            ["pdftoppm", "-png", "-r", str(dpi), "-f", str(page), "-l", str(page),
+             "-singlefile", str(src), str(prefix)],
+            capture_output=True)
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr.decode("utf-8", "replace")[:200])
+        out = prefix.with_suffix(".png")
+        if not out.is_file():
+            raise RuntimeError("pdftoppm 没生成 PNG")
+        return out.read_bytes()
+
+
 def normalize_text(text: str) -> str:
     text = (text or "").replace("\r\n", "\n").replace("\r", "\n").replace("\xa0", " ")
     lines = [line.rstrip() for line in text.split("\n")]

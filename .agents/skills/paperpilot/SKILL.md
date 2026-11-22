@@ -175,7 +175,7 @@ set_config(key="half_life_days", value=45)
 | `fetch_query(queries, days, windows, limit)` | 短语扫（OR） |
 | `fetch_paper(arxiv_id)` | 单篇拉入（幂等） |
 | `fetch_fulltext(arxiv_id, kinds="pdf,html,txt")` | **用户明确要全文时**才抓；PDF/HTML/TXT 落进本地文件库，并从 HTML 顺带抽图 |
-| `fetch_figures(arxiv_id)` | 从已存 HTML 重抽图（给老全文补图；caption/图号一起存） |
+| `fetch_figures(arxiv_id)` | 从已存 HTML 重抽图（caption/图号）；HTML 只有 SVG 时用 PDF 图页渲染兜底 |
 
 > **全文是可选属性，不是入库前置。** 正常流程（搜论文 → 看摘要 → 写卡 → 落稿）
 > 一律不抓全文；只有用户明确说"把全文放进来/精读"，或自己把文件放进

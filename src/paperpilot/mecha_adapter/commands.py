@@ -319,11 +319,41 @@ def build_commands(ctx: Context, software) -> list[str]:
         return url.replace("https://arxiv.org/pdf/", "https://export.arxiv.org/pdf/", 1)
 
 
-    def _save_figures(aid: str, version: str, html_body: bytes) -> list[dict]:
-        """从已存 HTML 抽图并下载；成功才替换旧图，避免一次网络失败清空。"""
+
+    def _save_pdf_pages(aid: str, version: str, pdf_body: bytes) -> list[dict]:
+        """HTML 没有位图（例如全是 SVG）时，把带 Figure 的 PDF 页渲染成 PNG。"""
+        pages = files_lib.pdf_figure_pages(pdf_body)
+        if not pages:
+            return []
+        store = _file_store()
+        staged = []
+        for index, item in enumerate(pages):
+            try:
+                png = files_lib.render_pdf_page(pdf_body, item["page"])
+            except Exception:
+                continue
+            staged.append((index, item, store.put(png)))
+        if not staged:
+            return []
+        repo.clear_files(aid, "image")
+        saved = []
+        for index, item, blob in staged:
+            row = repo.put_file(aid, kind="image", seq=index, version=version,
+                                sha256=blob["sha256"], size=blob["bytes"],
+                                mime="image/png", origin="pdf-page",
+                                meta={"caption": item["caption"],
+                                      "figure": item["figure"], "page": item["page"],
+                                      "alt": f"PDF page {item['page']}"})
+            if row:
+                saved.append(row)
+        return saved
+
+    def _save_figures(aid: str, version: str, html_body: bytes,
+                      pdf_body: bytes = b"") -> list[dict]:
+        """从已存 HTML 抽图并下载；HTML 没位图就用 PDF 图页兜底。"""
         figures = files_lib.html_figures(html_body)
         if not figures:
-            return []
+            return _save_pdf_pages(aid, version, pdf_body) if pdf_body else []
         store = _file_store()
         client = ArxivClient(min_interval=0.4, timeout=settings.arxiv_timeout, retries=2)
         staged: list[tuple[int, dict, dict]] = []
@@ -437,8 +467,8 @@ def build_commands(ctx: Context, software) -> list[str]:
                     statuses["txt"] = f"ok ({len(text)} 字)"
                 elif "txt" not in statuses:
                     statuses["txt"] = "没有可抽的源"
-            if html_body:
-                figures = _save_figures(aid, version, html_body)
+            if html_body or pdf_body:
+                figures = _save_figures(aid, version, html_body, pdf_body)
                 if figures:
                     stored.extend(figures)
                     statuses["figures"] = f"ok ({len(figures)})"
@@ -479,15 +509,18 @@ def build_commands(ctx: Context, software) -> list[str]:
         paper = repo.paper(aid)
         if paper is None:
             raise MechaError(f"库里没有 {aid}", kind="not_found", hint="先 fetch_paper")
-        row = repo.file(aid, "html")
-        if row is None:
-            raise MechaError(f"{aid} 还没有 HTML", kind="no_html",
-                             hint="先 fetch_fulltext(kinds='html') 再抽图")
-        body = _file_store().read(row["sha256"])
-        figures = _save_figures(aid, paper.get("version") or "", body)
+        store = _file_store()
+        html_row = repo.file(aid, "html")
+        pdf_row = repo.file(aid, "pdf")
+        if html_row is None and pdf_row is None:
+            raise MechaError(f"{aid} 还没有 HTML/PDF", kind="no_html",
+                             hint="先 fetch_fulltext(kinds='html,pdf') 再抽图")
+        html_body = store.read(html_row["sha256"]) if html_row else b""
+        pdf_body = store.read(pdf_row["sha256"]) if pdf_row else b""
+        figures = _save_figures(aid, paper.get("version") or "", html_body, pdf_body)
         if not figures:
-            raise MechaError(f"{aid} 的 HTML 里没有可下载的图", kind="no_figures",
-                             hint="可能是 SVG/内联图；PDF 页图可另行渲染")
+            raise MechaError(f"{aid} 的 HTML/PDF 里没有可用的图", kind="no_figures",
+                             hint="HTML 可能只有 SVG；PDF 页里也没找到 Figure 标记")
         repo.record(op="file.figures", target=aid, actor=_actor(),
                     after={"count": len(figures),
                            "files": [{"kind": item["kind"], "seq": item["seq"],
@@ -497,8 +530,8 @@ def build_commands(ctx: Context, software) -> list[str]:
 
     register(define_command(
         name="fetch_figures", scope=("fetch",), side_effect=True,
-        description="从已存 HTML 抽图并下载（带 caption/图号）。给已有全文补图时用；"
-                    "fetch_fulltext 默认也会顺带抽。",
+        description="从已存 HTML 抽图并下载（带 caption/图号）；HTML 只有 SVG 时"
+                    "用 PDF 图页渲染兜底。给已有全文补图时用；fetch_fulltext 默认也会顺带抽。",
         parameters=_schema({"arxiv_id": _ID}, ["arxiv_id"]),
         output_schema=_out({"arxiv_id": {"type": "string"}, "count": {"type": "integer"},
                                "figures": {"type": "array"}},
