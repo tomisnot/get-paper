@@ -140,3 +140,50 @@ def test_web_upload_serve_and_read(stack, ctx, paper):
     reader = client.get(f"/papers/{aid}/text")
     assert reader.status_code == 200
     assert "hello upload" in reader.text
+
+def test_html_figures_resolve_and_filter():
+    raw = (b'<figure><img src="2207.12930v2/fig1.png" alt="a">'
+           b'<figcaption>Figure 1: Test caption</figcaption></figure>'
+           b'<img src="/static/base/logo.svg">')
+    figs = files_lib.html_figures(raw)
+    assert len(figs) == 1
+    assert figs[0]["url"] == "https://arxiv.org/html/2207.12930v2/fig1.png"
+    assert figs[0]["figure"] == 1
+    assert "Test caption" in figs[0]["caption"]
+
+
+def test_fetch_fulltext_stores_figures(stack, paper, monkeypatch):
+    aid = paper("2610.06005")
+
+    def download(self, url):
+        if "/pdf/" in url:
+            return {"ok": True, "status": 200, "body": b"%PDF-1.4\n%fake\n",
+                    "content_type": "application/pdf", "error": ""}
+        if url.endswith(".png"):
+            return {"ok": True, "status": 200,
+                    "body": b"\x89PNG\r\n\x1a\n" + b"0" * 4096,
+                    "content_type": "image/png", "error": ""}
+        return {"ok": True, "status": 200,
+                "body": b"<html><body><p>text</p><figure>"
+                        b'<img src="2610.06005v1/fig1.png" alt="demo">'
+                        b"<figcaption>Figure 1: demo caption</figcaption></figure></body></html>",
+                "content_type": "text/html", "error": ""}
+
+    monkeypatch.setattr(ArxivClient, "download", download)
+    result = stack.invoke("fetch_fulltext", {"arxiv_id": aid}, side="ai")
+    assert not result["is_error"], result
+    assert result["value"]["statuses"]["figures"].startswith("ok")
+    images = [f for f in stack.repo.files_of(aid) if f["kind"] == "image"]
+    assert len(images) == 1 and images[0]["seq"] == 0
+    assert "demo caption" in images[0]["meta"]["caption"]
+
+    view = stack.tools.execute("read_paper", {"arxiv_id": aid})["value"]["paper"]
+    image = next(f for f in view["files"] if f["kind"] == "image")
+    assert image["exists"] is True
+    assert Path(image["path"]).read_bytes()[:4] == b"\x89PNG"
+
+    from paperpilot.web import create_app
+    client = TestClient(create_app(stack))
+    served = client.get(f"/papers/{aid}/file/image?seq=0")
+    assert served.status_code == 200
+    assert served.content[:4] == b"\x89PNG"

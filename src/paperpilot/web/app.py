@@ -377,8 +377,8 @@ def create_app(stack: Stack) -> FastAPI:
         return redirect(f"/papers/{arxiv_id}", msg)
 
     @app.get("/papers/{arxiv_id}/file/{kind}")
-    def serve_paper_file(arxiv_id: str, kind: str, download: int = 0):
-        row = repo.file(arxiv_id, kind)
+    def serve_paper_file(arxiv_id: str, kind: str, seq: int = 0, download: int = 0):
+        row = repo.file(arxiv_id, kind, seq)
         if row is None:
             raise HTTPException(status_code=404, detail="没有这种全文")
         path = files_lib.FileStore(Path(settings.data_dir) / "files").path(row["sha256"])
@@ -387,8 +387,10 @@ def create_app(stack: Stack) -> FastAPI:
         # 存档 HTML 可能带脚本：一律当纯文本看，不在同源执行。
         media = ("text/plain; charset=utf-8" if kind == "html"
                  else row["mime"] or files_lib.MIME.get(kind, "application/octet-stream"))
-        suffix = {"pdf": ".pdf", "html": ".html", "txt": ".txt", "image": ".bin"}.get(kind, "")
-        return FileResponse(path, media_type=media, filename=f"{arxiv_id}{suffix}",
+        suffix = {"pdf": ".pdf", "html": ".html", "txt": ".txt", "image": ".png"}.get(kind, "")
+        filename = (f"{arxiv_id}-fig{seq}{suffix}" if kind == "image"
+                    else f"{arxiv_id}{suffix}")
+        return FileResponse(path, media_type=media, filename=filename,
                             content_disposition_type="attachment" if download else "inline")
 
     @app.get("/papers/{arxiv_id}/text", response_class=HTMLResponse)

@@ -71,14 +71,29 @@
       <td>{{ file.origin }}</td>
       <td class="muted small">{{ file.fetched_at | fmt }}</td>
       <td>
-        <a href="/papers/{{ paper.arxiv_id }}/file/{{ file.kind }}" target="_blank" rel="noopener">打开</a>
-        · <a href="/papers/{{ paper.arxiv_id }}/file/{{ file.kind }}?download=1">下载</a>
+        <a href="/papers/{{ paper.arxiv_id }}/file/{{ file.kind }}?seq={{ file.seq }}" target="_blank" rel="noopener">打开</a>
+        · <a href="/papers/{{ paper.arxiv_id }}/file/{{ file.kind }}?seq={{ file.seq }}&download=1">下载</a>
       </td>
     </tr>
     {% endfor %}
   </table>
   {% else %}
   <p class="muted">还没有全文。正常看摘要不需要它；需要精读时再抓或上传。</p>
+  {% endif %}
+  {% set figs = paper.files | selectattr("kind", "equalto", "image") | list %}
+  {% if figs %}
+  <div class="figures">
+    {% for file in figs %}
+    <figure>
+      <img src="/papers/{{ paper.arxiv_id }}/file/image?seq={{ file.seq }}"
+           alt="{{ file.meta.alt or '' }}" loading="lazy">
+      <figcaption>
+        {% if file.meta.figure %}图 {{ file.meta.figure }}{% endif %}
+        {{ file.meta.caption or "" }}
+      </figcaption>
+    </figure>
+    {% endfor %}
+  </div>
   {% endif %}
   <div class="row" style="margin-top:10px;">
     <form method="post" action="/papers/{{ paper.arxiv_id }}/fulltext">

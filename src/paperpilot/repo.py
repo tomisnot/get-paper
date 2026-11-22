@@ -233,6 +233,18 @@ class Repo:
         return self.file(arxiv_id, kind, seq)
 
     @transactional
+    def clear_files(self, arxiv_id: str, kind: str) -> int:
+        """删除某类全文的全部登记（抽图重跑前用）。"""
+        paper = self.paper(arxiv_id)
+        if paper is None:
+            return 0
+        cur = self.conn.execute(
+            "DELETE FROM paper_files WHERE paper_id=? AND kind=?",
+            (paper["id"], kind))
+        self.conn.commit()
+        return cur.rowcount
+
+    @transactional
     def delete_file(self, arxiv_id: str, kind: str, seq: int = 0) -> bool:
         paper = self.paper(arxiv_id)
         if paper is None:

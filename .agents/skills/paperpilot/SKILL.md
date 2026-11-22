@@ -3,7 +3,7 @@ name: paperpilot
 description: >-
   PaperPilot（新架构）操作纪律。当需要抓 arXiv 入库、按兴趣画像排序、读论文摘要写卡、
   把结果写成「草稿」给 Web 看、查引文脉络、抽样打破信息茧房、调画像或配置时读它。
-  含开工前四样、五个工作流、33 个工具的分组与回执读法、写权与作用域、以及十条常见误区。
+  含开工前四样、五个工作流、34 个工具的分组与回执读法、写权与作用域、以及十条常见误区。
 ---
 
 # PaperPilot 操作纪律（AI 面）
@@ -166,19 +166,22 @@ set_config(key="half_life_days", value=45)
 
 **它只报不拦**——但你要把前三项当红灯看。
 
-## 4. 工具表（33 个）
+## 4. 工具表（34 个）
 
-### 抓取（4）
+### 抓取（5）
 | 工具 | 用途 |
 |---|---|
 | `fetch_papers(days, windows, regions)` | 分类 × 日历全域扫，落账 |
 | `fetch_query(queries, days, windows, limit)` | 短语扫（OR） |
 | `fetch_paper(arxiv_id)` | 单篇拉入（幂等） |
-| `fetch_fulltext(arxiv_id, kinds="pdf,html,txt")` | **用户明确要全文时**才抓；PDF/HTML/TXT 落进本地文件库 |
+| `fetch_fulltext(arxiv_id, kinds="pdf,html,txt")` | **用户明确要全文时**才抓；PDF/HTML/TXT 落进本地文件库，并从 HTML 顺带抽图 |
+| `fetch_figures(arxiv_id)` | 从已存 HTML 重抽图（给老全文补图；caption/图号一起存） |
 
 > **全文是可选属性，不是入库前置。** 正常流程（搜论文 → 看摘要 → 写卡 → 落稿）
 > 一律不抓全文；只有用户明确说"把全文放进来/精读"，或自己把文件放进
 > `data/inbox/` 时，才用 `fetch_fulltext` / `paper_file`。别为了"资料齐全"擅自抓，PDF 很占地方。
+> 全文默认**配图**：`paper_files` 里 `kind=image, seq=N`，`read_paper.files` 带本地 `path`；
+> 图也可单独用 `fetch_figures` 补。
 
 ### 读（15）
 | 工具 | 用途 |
@@ -199,8 +202,8 @@ set_config(key="half_life_days", value=45)
 | `read_write_authority()` | 当前写权：此刻谁能写、要不要人开闸（被拒后先查它，别盲撞） |
 | `read_text(arxiv_id, offset?, limit?)` | 读 TXT 的兜底；优先用 `read_paper.files.path` 自己读 |
 
-### 写（18，含抓取与全文）
-上面「抓取」四个，加上：
+### 写（19，含抓取与全文）
+上面「抓取」五个，加上：
 `paper_file(action="attach|delete")`、`tag_paper`、`alias_term`、`write_card`、
 `set_paper_state(starred/read/skipped)`、`add_note`、`record_signal`、
 `recompute_weights`、`set_anchor`、`write_linear`、`write_network`、
@@ -216,7 +219,7 @@ set_config(key="half_life_days", value=45)
 > `paper_file` 只管用户自己放进来的文件（`data/inbox/`）；抓 arXiv 全文是 `fetch_fulltext`。
 > `draft_admin` 管改名/删除/设默认；写内容仍是 `write_linear` / `write_network`。
 
-合计：15 读 + 18 写 = 33。
+合计：15 读 + 19 写 = 34。
 ## 5. 回执与错误
 
 - **成功**：直接是 JSON 对象（`{"papers": …, "count": …}`）。

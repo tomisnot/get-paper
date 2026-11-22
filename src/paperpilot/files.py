@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import hashlib
 import io
+import mimetypes
 import re
 from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import urlparse
 
 #: 允许的全文类型。image 先留位（P2），暂不自动生成。
 KINDS = ("pdf", "html", "txt", "image")
@@ -126,6 +128,96 @@ def pdf_to_text(raw: bytes) -> str:
         except Exception:                 # 单页坏了不影响其余页
             pages.append("")
     return normalize_text("\n\n".join(pages))
+
+
+
+
+class _FigureReader(HTMLParser):
+    """收集 <figure><img><figcaption>；没有 figure 包裹的 img 进 loose。"""
+
+    SKIP = ("/static/", "data:", "logo", "favicon", "smileybones", "funders")
+    IMAGE_SUFFIX = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.figures: list[dict] = []
+        self.loose: list[dict] = []
+        self._current: dict | None = None
+        self._caption = False
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        attrs = dict(attrs)
+        if tag == "figure":
+            self._current = {"src": "", "alt": "", "caption": ""}
+        elif tag == "img":
+            src = (attrs.get("src") or "").strip()
+            if not src:
+                return
+            if self._current is not None and not self._current["src"]:
+                self._current["src"] = src
+                self._current["alt"] = (attrs.get("alt") or "").strip()
+            elif self._current is None:
+                self.loose.append({"src": src, "alt": (attrs.get("alt") or "").strip(),
+                                   "caption": ""})
+        elif tag == "figcaption" and self._current is not None:
+            self._caption = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "figcaption":
+            self._caption = False
+        elif tag == "figure" and self._current is not None:
+            if self._current["src"]:
+                self.figures.append(self._current)
+            self._current = None
+
+    def handle_data(self, data: str) -> None:
+        if self._caption and self._current is not None:
+            self._current["caption"] += " " + data
+
+
+def _figure_url(src: str) -> str:
+    src = (src or "").strip()
+    if src.startswith(("http://", "https://")):
+        return src
+    if src.startswith("//"):
+        return "https:" + src
+    if src.startswith("/"):
+        return "https://arxiv.org" + src
+    return "https://arxiv.org/html/" + src.lstrip("./")
+
+
+def html_figures(raw: bytes, *, limit: int = 20) -> list[dict]:
+    """从 arXiv HTML 抽图：返回 urls + caption + 图号，已过滤 logo/图标/内联 base64。"""
+    reader = _FigureReader()
+    try:
+        reader.feed(raw.decode("utf-8", "replace"))
+    except Exception:
+        return []
+    items = reader.figures or reader.loose
+    out: list[dict] = []
+    seen: set[str] = set()
+    for item in items:
+        src = item.get("src", "")
+        low = src.lower()
+        if any(skip in low for skip in _FigureReader.SKIP):
+            continue
+        suffix = Path(urlparse(src).path).suffix.lower()
+        if suffix not in _FigureReader.IMAGE_SUFFIX:
+            continue
+        url = _figure_url(src)
+        if url in seen:
+            continue
+        seen.add(url)
+        caption = normalize_text(item.get("caption", ""))[:1000]
+        match = re.search(r"figure\s*(\d+)", caption, re.I)
+        number = int(match.group(1)) if match else len(out) + 1
+        mime = mimetypes.guess_type(url)[0] or "image/png"
+        out.append({"url": url, "caption": caption,
+                    "alt": (item.get("alt") or "").strip()[:200],
+                    "figure": number, "mime": mime})
+        if len(out) >= limit:
+            break
+    return out
 
 
 def normalize_text(text: str) -> str:

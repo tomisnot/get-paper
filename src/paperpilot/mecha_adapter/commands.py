@@ -20,7 +20,7 @@ from mecha.operations import current_operation
 from .. import drafts as draft_lib
 from .. import files as files_lib
 from .. import scoring
-from ..arxiv_client import ArxivError
+from ..arxiv_client import ArxivClient, ArxivError
 from ..context import Context
 from ..ids import base_id
 from ..repo import RevisionConflict
@@ -80,7 +80,7 @@ DRAFT_WRITE_COMMANDS = ("write_linear", "write_network", "draft_admin")
 #: 先做网络请求、再单独提交一个数据库批次的命令。
 #: 它们不套命令级事务：网络等待不能占着数据库事务（框架的同一纪律）。
 NETWORK_COMMANDS = ("fetch_paper", "fetch_papers", "fetch_query", "fetch_fulltext",
-                    "sync_citations")
+                    "fetch_figures", "sync_citations")
 
 
 def input_basis(name: str, args: dict) -> dict | None:
@@ -318,6 +318,42 @@ def build_commands(ctx: Context, software) -> list[str]:
         url = paper.get("pdf_url") or f"https://arxiv.org/pdf/{aid}"
         return url.replace("https://arxiv.org/pdf/", "https://export.arxiv.org/pdf/", 1)
 
+
+    def _save_figures(aid: str, version: str, html_body: bytes) -> list[dict]:
+        """从已存 HTML 抽图并下载；成功才替换旧图，避免一次网络失败清空。"""
+        figures = files_lib.html_figures(html_body)
+        if not figures:
+            return []
+        store = _file_store()
+        client = ArxivClient(min_interval=0.4, timeout=settings.arxiv_timeout, retries=2)
+        staged: list[tuple[int, dict, dict]] = []
+        try:
+            for index, fig in enumerate(figures):
+                result = client.download(fig["url"])
+                if not result["ok"]:          # 主站偶发 TLS 失败，退 export
+                    alt = fig["url"].replace("https://arxiv.org/",
+                                             "https://export.arxiv.org/", 1)
+                    if alt != fig["url"]:
+                        result = client.download(alt)
+                if not result["ok"] or len(result["body"]) < 2048:
+                    continue
+                staged.append((index, fig, store.put(result["body"])))
+        finally:
+            client.close()
+        if not staged:
+            return []
+        repo.clear_files(aid, "image")
+        saved = []
+        for index, fig, blob in staged:
+            row = repo.put_file(aid, kind="image", seq=index, version=version,
+                                sha256=blob["sha256"], size=blob["bytes"],
+                                mime=fig["mime"], source_url=fig["url"], origin="arxiv",
+                                meta={"caption": fig["caption"],
+                                      "figure": fig["figure"], "alt": fig["alt"]})
+            if row:
+                saved.append(row)
+        return saved
+
     def fetch_fulltext(arxiv_id: str, kinds: str = "pdf,html,txt") -> CommandResult:
         """按需抓全文。**正常流程不会调它**：只有用户明确说要全文时才用。"""
         aid = base_id(arxiv_id)
@@ -339,6 +375,7 @@ def build_commands(ctx: Context, software) -> list[str]:
         statuses: dict[str, str] = {}
         stored: list[dict] = []
         pdf_body = b""
+        html_body = b""
         html_text = ""
         version = paper.get("version") or ""
         try:
@@ -377,6 +414,7 @@ def build_commands(ctx: Context, software) -> list[str]:
                                         meta={"content_type": result["content_type"]})
                     if row:
                         stored.append(row)
+                    html_body = body
                     html_text = files_lib.html_to_text(body)
                     statuses["html"] = f"ok ({blob['bytes']} bytes)"
                 else:
@@ -399,6 +437,15 @@ def build_commands(ctx: Context, software) -> list[str]:
                     statuses["txt"] = f"ok ({len(text)} 字)"
                 elif "txt" not in statuses:
                     statuses["txt"] = "没有可抽的源"
+            if html_body:
+                figures = _save_figures(aid, version, html_body)
+                if figures:
+                    stored.extend(figures)
+                    statuses["figures"] = f"ok ({len(figures)})"
+                else:
+                    statuses["figures"] = "none"
+            else:
+                statuses["figures"] = "skipped（没有 HTML）"
         finally:
             client.close()
         if not stored:
@@ -413,8 +460,8 @@ def build_commands(ctx: Context, software) -> list[str]:
 
     register(define_command(
         name="fetch_fulltext", scope=("fetch",), side_effect=True,
-        description="按需抓一篇的全文（PDF/HTML/TXT）。普通搜论文、看摘要**不需要**它；"
-                    "只有用户明确要全文时才调。",
+        description="按需抓一篇的全文（PDF/HTML/TXT，并从 HTML 顺带抽图）。"
+                    "普通搜论文、看摘要**不需要**它；只有用户明确要全文时才调。",
         parameters=_schema({"arxiv_id": _ID,
                             "kinds": {"type": "string",
                                       "description": "pdf,html,txt 的逗号组合，默认三者都要"}},
@@ -424,6 +471,39 @@ def build_commands(ctx: Context, software) -> list[str]:
                                "files": {"type": "array"}},
                               ["arxiv_id", "statuses", "files"]),
     ), fetch_fulltext)
+
+
+    def fetch_figures(arxiv_id: str) -> CommandResult:
+        """从已存 HTML 重新抽图（已有图会被这次结果替换）。"""
+        aid = base_id(arxiv_id)
+        paper = repo.paper(aid)
+        if paper is None:
+            raise MechaError(f"库里没有 {aid}", kind="not_found", hint="先 fetch_paper")
+        row = repo.file(aid, "html")
+        if row is None:
+            raise MechaError(f"{aid} 还没有 HTML", kind="no_html",
+                             hint="先 fetch_fulltext(kinds='html') 再抽图")
+        body = _file_store().read(row["sha256"])
+        figures = _save_figures(aid, paper.get("version") or "", body)
+        if not figures:
+            raise MechaError(f"{aid} 的 HTML 里没有可下载的图", kind="no_figures",
+                             hint="可能是 SVG/内联图；PDF 页图可另行渲染")
+        repo.record(op="file.figures", target=aid, actor=_actor(),
+                    after={"count": len(figures),
+                           "files": [{"kind": item["kind"], "seq": item["seq"],
+                                      "bytes": item["bytes"]} for item in figures]})
+        return _ok(arxiv_id=aid, count=len(figures), figures=figures,
+                   hint="read_paper.files 里 kind=image 的项带 path，可直接读")
+
+    register(define_command(
+        name="fetch_figures", scope=("fetch",), side_effect=True,
+        description="从已存 HTML 抽图并下载（带 caption/图号）。给已有全文补图时用；"
+                    "fetch_fulltext 默认也会顺带抽。",
+        parameters=_schema({"arxiv_id": _ID}, ["arxiv_id"]),
+        output_schema=_out({"arxiv_id": {"type": "string"}, "count": {"type": "integer"},
+                               "figures": {"type": "array"}},
+                              ["arxiv_id", "count", "figures"]),
+    ), fetch_figures)
 
     def attach_file(arxiv_id: str, filename: str, kind: str = "") -> CommandResult:
         """把 data/inbox 里的文件挂到论文上；PDF/HTML 顺带抽一份 txt。"""

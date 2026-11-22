@@ -198,6 +198,12 @@ input[type="number"] { width: 110px; }
 .tag.anchor { background: #fef9c3; color: #854d0e; }
 .anchors { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
 
+/* 全文配图 */
+.figures { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; margin-top: 12px; }
+.figures figure { margin: 0; border: 1px solid var(--line); border-radius: 6px; padding: 6px; background: #fff; }
+.figures img { width: 100%; height: 160px; object-fit: contain; display: block; }
+.figures figcaption { font-size: 11.5px; color: var(--muted); margin-top: 6px; line-height: 1.45; }
+
 /* 论文全文阅读 */
 pre.fulltext {
   white-space: pre-wrap;
