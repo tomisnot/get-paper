@@ -93,7 +93,7 @@ src/paperpilot/
     hub.py                 进程入口（四个面）
   web/                   五页 + 叶子页
 scripts/import_legacy.py 一次性数据导入
-tests/                   64 个测试
+tests/                   65 个测试
 ```
 
 运行期数据分两处：`data/` 是业务库（论文 / 草稿 / 事件账 / `files/` 全文 / `inbox/` 待挂文件），`.mecha/` 是框架实例身份与运行记录（instance.json、runs、jobs、artifacts）。备份或迁移时两个一起搬：只搬其中一个会丢同一台软件的身份或运行历史。
