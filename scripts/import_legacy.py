@@ -106,6 +106,7 @@ def main() -> int:
     cards = load_cards(old)
     inserted = 0
     with_cards = []
+    with_terms = []
     for old_pid, card in cards.items():
         new_pid = new_ids.get(old_pid)
         if new_pid is None:
@@ -114,6 +115,15 @@ def main() -> int:
                            card["results"], card["novelty"],
                            json.dumps(card["terms"], ensure_ascii=False),
                            card["model"], now))
+        for term in card["terms"]:
+            text = " ".join(str(term).split()).strip()
+            if text:
+                with_terms.append((new_pid, text, "card", now))
+    if with_terms and not args.dry_run:
+        repo.conn.executemany(
+            "INSERT OR IGNORE INTO paper_terms (paper_id, term, source, added_at)"
+            " VALUES (?,?,?,?)", with_terms)
+        repo.conn.commit()
     if with_cards and not args.dry_run:
         repo.conn.executemany(
             "INSERT INTO cards (paper_id, tldr, problem, method, results, novelty, terms,"

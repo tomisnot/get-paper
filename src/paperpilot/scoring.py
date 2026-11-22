@@ -82,7 +82,8 @@ def title_words(title: str) -> list[str]:
     return out[:12]
 
 
-def paper_features(paper: dict, card: dict | None = None) -> dict:
+def paper_features(paper: dict, card: dict | None = None,
+                   terms: list[str] | None = None) -> dict:
     """一篇论文的特征。
 
     - `category` / `primary`：精确匹配 + **主/副区分**（主分类比顺带挂的副分类重要）；
@@ -95,8 +96,9 @@ def paper_features(paper: dict, card: dict | None = None) -> dict:
     primary = paper.get("primary_category") or ""
     if primary and primary not in categories:
         categories.append(primary)
-    terms = [t.get("canonical") if isinstance(t, dict) else str(t)
-             for t in (card or {}).get("terms") or []]
+    if terms is None:                       # 没单独给就退回卡里的快照（旧调用不变）
+        terms = (card or {}).get("terms") or []
+    terms = [t.get("canonical") if isinstance(t, dict) else str(t) for t in terms]
     terms = [t for t in terms if t and not is_generic_term(t)]
     title = paper.get("title") or ""
     abstract = paper.get("abstract") or ""
@@ -284,10 +286,10 @@ def rank(repo: Repo, papers: list[dict], half_life_days: float) -> list[dict]:
     snapshot["term"] = {
         key: value for key, value in (snapshot.get("term") or {}).items()
         if len(_norm_text(key).split()) >= 2 or key in allowed}
-    cards = repo.cards_of([p["arxiv_id"] for p in papers])
+    terms = repo.terms_map([p["arxiv_id"] for p in papers])
     out = []
     for paper in papers:
-        features = paper_features(paper, cards.get(paper["arxiv_id"]))
+        features = paper_features(paper, terms=terms.get(paper["arxiv_id"], []))
         value, why = score(features, snapshot)
         out.append({"paper": paper, "score": value, "why": why})
     out.sort(key=lambda item: (-item["score"], item["paper"]["arxiv_id"]))
@@ -295,14 +297,25 @@ def rank(repo: Repo, papers: list[dict], half_life_days: float) -> list[dict]:
 
 
 def _profile_basis(repo: Repo, signal_weights: dict[str, float]) -> str:
+    """画像输入的口径指纹：权重 + 被信号命中论文的元数据/分类/**关键词**。
+
+    关键词从 paper_terms 来（不是卡里那份快照）——否则任务中补一个词不会让画像变脏。
+    """
     import hashlib
     rows = repo.conn.execute(
-        "SELECT p.arxiv_id,p.title,p.authors,p.categories,p.primary_category,"
-        "COALESCE(c.revision,0) AS card_revision FROM papers p "
-        "LEFT JOIN cards c ON c.paper_id=p.id WHERE p.arxiv_id IN "
+        "SELECT p.arxiv_id,p.title,p.authors,p.categories,p.primary_category"
+        " FROM papers p WHERE p.arxiv_id IN "
         "(SELECT target FROM events WHERE op LIKE 'signal:%') ORDER BY p.arxiv_id").fetchall()
+    term_rows = repo.conn.execute(
+        "SELECT p.arxiv_id, t.term FROM paper_terms t JOIN papers p ON p.id=t.paper_id"
+        " WHERE p.arxiv_id IN (SELECT target FROM events WHERE op LIKE 'signal:%')"
+        " ORDER BY p.arxiv_id, t.term").fetchall()
+    terms: dict[str, list[str]] = {}
+    for row in term_rows:
+        terms.setdefault(row["arxiv_id"], []).append(row["term"])
+    features = [dict(row) | {"terms": terms.get(row["arxiv_id"], [])} for row in rows]
     return hashlib.sha256(db.dumps({"weights": signal_weights,
-                                   "features": [dict(row) for row in rows]}).encode()).hexdigest()
+                                   "features": features}).encode()).hexdigest()
 
 
 def _profile_transaction(fn):
@@ -337,7 +350,7 @@ def recompute_profile(repo: Repo, signal_weights: dict[str, float]) -> dict:
         if paper is None:
             missing.append(signal["target"])
             continue
-        features = paper_features(paper, repo.card(paper["id"]))
+        features = paper_features(paper, terms=repo.terms_of(paper["arxiv_id"]))
         # 特征不是等价的：主分类说明"这篇属于哪个领域"，副分类只是"也沾一点"，
         # 作者是品味（噪声更大）。三档系数，与打分侧的假设保持一致。
         # ⚠ 但**一篇论文对分类维的总投放必须恒等于 weight**：挂 4 个分类的论文原来白拿

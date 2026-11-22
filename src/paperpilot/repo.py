@@ -173,6 +173,7 @@ class Repo:
                 "SELECT COUNT(*) c FROM marks WHERE paper_id=?", (pid,)).fetchone()["c"],
             "in_drafts": self.drafts_of(paper["arxiv_id"]),
             "files": self._files_for(pid, paper["version"]),
+            "terms": self._terms_for(pid),
         })
         return paper
 
@@ -242,6 +243,85 @@ class Repo:
         self.conn.commit()
         return cur.rowcount > 0
 
+    # ------------------------------------------------------------------ 关键词
+    def _terms_for(self, paper_id: int) -> list[str]:
+        rows = self.conn.execute(
+            "SELECT term FROM paper_terms WHERE paper_id=? ORDER BY term",
+            (paper_id,)).fetchall()
+        return [row["term"] for row in rows]
+
+    def terms_of(self, arxiv_id: str) -> list[str]:
+        paper = self.paper(arxiv_id)
+        return self._terms_for(paper["id"]) if paper else []
+
+    def terms_map(self, arxiv_ids: Iterable[str]) -> dict[str, list[str]]:
+        ids = [base_id(a) for a in arxiv_ids if a]
+        if not ids:
+            return {}
+        marks = ",".join("?" * len(ids))
+        rows = self.conn.execute(
+            f"SELECT p.arxiv_id, t.term FROM paper_terms t"
+            f" JOIN papers p ON p.id=t.paper_id"
+            f" WHERE p.arxiv_id IN ({marks}) ORDER BY p.arxiv_id, t.term", ids).fetchall()
+        out: dict[str, list[str]] = {}
+        for row in rows:
+            out.setdefault(row["arxiv_id"], []).append(row["term"])
+        return out
+
+    def _insert_terms(self, paper_id: int, terms: Iterable[str], *,
+                      source: str, added_at: str | None = None) -> list[str]:
+        added = []
+        for raw in terms or []:
+            term = " ".join(str(raw).split()).strip()
+            if not term:
+                continue
+            cur = self.conn.execute(
+                "INSERT OR IGNORE INTO paper_terms (paper_id, term, source, added_at)"
+                " VALUES (?,?,?,?)",
+                (paper_id, term, source, added_at or db.now_iso()))
+            if cur.rowcount:
+                added.append(term)
+        return added
+
+    @transactional
+    def add_terms(self, arxiv_id: str, terms: Iterable[str], *,
+                  source: str = "tag") -> list[str]:
+        paper = self.paper(arxiv_id)
+        if paper is None:
+            return []
+        added = self._insert_terms(paper["id"], terms, source=source)
+        self.conn.commit()
+        return added
+
+    @transactional
+    def remove_terms(self, arxiv_id: str, terms: Iterable[str]) -> list[str]:
+        paper = self.paper(arxiv_id)
+        if paper is None:
+            return []
+        removed = []
+        for raw in terms or []:
+            term = " ".join(str(raw).split()).strip()
+            if not term:
+                continue
+            cur = self.conn.execute(
+                "DELETE FROM paper_terms WHERE paper_id=? AND term=?",
+                (paper["id"], term))
+            if cur.rowcount:
+                removed.append(term)
+        self.conn.commit()
+        return removed
+
+    def terms_counts(self, q: str = "", *, limit: int = 50) -> list[dict]:
+        sql = "SELECT term, COUNT(*) AS papers FROM paper_terms"
+        args: list = []
+        if q:
+            sql += " WHERE term LIKE ?"
+            args.append(f"%{q}%")
+        sql += " GROUP BY term ORDER BY papers DESC, term LIMIT ?"
+        args.append(int(limit))
+        return [{"term": row["term"], "papers": row["papers"]}
+                for row in self.conn.execute(sql, args).fetchall()]
+
     def papers_by_ids(self, arxiv_ids: Iterable[str]) -> dict[str, dict]:
         ids = [base_id(a) for a in arxiv_ids if a]
         if not ids:
@@ -251,13 +331,24 @@ class Repo:
             f"SELECT * FROM papers WHERE arxiv_id IN ({marks})", ids).fetchall()
         return {r["arxiv_id"]: self._paper_dict(r) for r in rows}
 
-    def count_papers(self) -> int:
+    def count_papers(self, term: str = "") -> int:
+        if term:
+            return self.conn.execute(
+                "SELECT COUNT(*) c FROM papers p JOIN paper_terms t ON t.paper_id=p.id"
+                " WHERE t.term=?", (term,)).fetchone()["c"]
         return self.conn.execute("SELECT COUNT(*) c FROM papers").fetchone()["c"]
 
-    def list_papers(self, *, limit: int = 50, offset: int = 0) -> list[dict]:
-        rows = self.conn.execute(
-            "SELECT * FROM papers ORDER BY published_at DESC, arxiv_id DESC"
-            " LIMIT ? OFFSET ?", (int(limit), int(offset))).fetchall()
+    def list_papers(self, *, limit: int = 50, offset: int = 0,
+                    term: str = "") -> list[dict]:
+        if term:
+            rows = self.conn.execute(
+                "SELECT p.* FROM papers p JOIN paper_terms t ON t.paper_id=p.id"
+                " WHERE t.term=? ORDER BY p.published_at DESC, p.arxiv_id DESC"
+                " LIMIT ? OFFSET ?", (term, int(limit), int(offset))).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM papers ORDER BY published_at DESC, arxiv_id DESC"
+                " LIMIT ? OFFSET ?", (int(limit), int(offset))).fetchall()
         return [self._paper_dict(r) for r in rows]
 
     def search(self, query: str = "", *, limit: int = 50) -> list[dict]:
@@ -266,8 +357,11 @@ class Repo:
             return self.list_papers(limit=limit)
         like = f"%{q}%"
         rows = self.conn.execute(
-            "SELECT * FROM papers WHERE title LIKE ? OR abstract LIKE ? OR arxiv_id LIKE ?"
-            " ORDER BY published_at DESC LIMIT ?", (like, like, like, int(limit))).fetchall()
+            "SELECT * FROM papers p WHERE p.title LIKE ? OR p.abstract LIKE ?"
+            " OR p.arxiv_id LIKE ? OR EXISTS (SELECT 1 FROM paper_terms t"
+            " WHERE t.paper_id=p.id AND t.term LIKE ?)"
+            " ORDER BY p.published_at DESC LIMIT ?",
+            (like, like, like, like, int(limit))).fetchall()
         return [self._paper_dict(r) for r in rows]
 
     def recent(self, *, days: float, limit: int = 500) -> list[dict]:
@@ -334,6 +428,7 @@ class Repo:
             (paper["id"], merged["tldr"], merged["problem"], merged["method"],
              merged["results"], merged["novelty"], db.dumps(merged["terms"]),
              model, db.now_iso()))
+        self._insert_terms(paper["id"], merged["terms"], source="card")
         self.save_revision("card", paper["arxiv_id"], self.card(paper["id"]))
         self.conn.commit()
         return True

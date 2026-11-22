@@ -3,7 +3,7 @@ name: paperpilot
 description: >-
   PaperPilot（新架构）操作纪律。当需要抓 arXiv 入库、按兴趣画像排序、读论文摘要写卡、
   把结果写成「草稿」给 Web 看、查引文脉络、抽样打破信息茧房、调画像或配置时读它。
-  含开工前四样、五个工作流、41 个工具的分组与回执读法、写权与作用域、以及十条常见误区。
+  含开工前四样、五个工作流、43 个工具的分组与回执读法、写权与作用域、以及十条常见误区。
 ---
 
 # PaperPilot 操作纪律（AI 面）
@@ -64,6 +64,7 @@ write_linear(title="1019-1024", entries=[{"arxiv_id": "…", "why": "…"}])
 回执里的 `checkup.no_card` 必须为空，否则回去补卡。
 
 `write_card` 是**增量**的：只改你给出的字段，没给的保持原样；要清空某一段就显式传空字符串。
+它的 `terms` 会**并入**论文关键词（不删旧词）；任务中补标签用 `tag_paper(terms=…, remove=…)`，删词必须显式。
 
 **两条写命令都默认增量**（`mode="merge"`）：评完一批就先发一批，不用等全评完；
 再发下一批时按 `arxiv_id` / 节点 `id` 认人，**没提到的条目不动**。
@@ -165,7 +166,7 @@ set_config(key="half_life_days", value=45)
 
 **它只报不拦**——但你要把前三项当红灯看。
 
-## 4. 工具表（41 个）
+## 4. 工具表（43 个）
 
 ### 抓取（3）
 | 工具 | 用途 |
@@ -186,13 +187,14 @@ set_config(key="half_life_days", value=45)
 > 一律不抓全文；只有用户明确说"把全文放进来/精读"，或自己把文件放进
 > `data/inbox/` 时，才用上面这几个。别为了"资料齐全"擅自抓，PDF 很占地方。
 
-### 读（17＋1）
+### 读（19）
 | 工具 | 用途 |
 |---|---|
 | `read_status()` | 库规模、卡数、收藏、草稿、边、扫描天数 |
-| `query_papers(limit, offset)` | 按发布日倒序列出 |
-| `search_papers(query, limit)` | 库内检索（标题/摘要/编号） |
-| `read_paper(arxiv_id)` | 一篇的全部状态：卡、人的状态、笔记、进过哪些草稿、已存全文 |
+| `query_papers(limit, offset, term)` | 按发布日倒序列出；给 `term` 就只看带这个词的 |
+| `search_papers(query, limit)` | 库内检索（标题/摘要/编号/关键词） |
+| `query_terms(q, limit)` | 已有词 + 篇数；打标签前先查，别造同义词 |
+| `read_paper(arxiv_id)` | 一篇的全部状态：卡、人的状态、笔记、草稿、全文、关键词 |
 | `read_profile(top)` | 三维权重、衰减读数、熵、锚点、信号计数 |
 | `query_drafts(kind)` | 草稿清单＋每页默认 |
 | `read_draft(ident)` | 读一份草稿（带卡与收藏态） |
@@ -205,13 +207,16 @@ set_config(key="half_life_days", value=45)
 | `read_config()` | 当前配置＋可写键＋信号权重 |
 | `read_write_authority()` | 当前写权：此刻谁能写、要不要人开闸（被拒后先查它，别盲撞） |
 
-### 写（20，含抓取三件套）
-`write_card`、`record_signal`、`star_paper`、`mark_read`、`skip_paper`、`add_note`、
+### 写（24，含抓取与全文）
+`write_card`、`tag_paper`、`record_signal`、`star_paper`、`mark_read`、`skip_paper`、`add_note`、
 `recompute_weights`、`add_anchor`、`remove_anchor`、`write_linear`、`write_network`、
 `rename_draft`、
 `delete_draft`、`set_default_draft`、`sync_citations`、`sync_cited_by`、`set_config`，
 加上上面「抓取」那三个，以及「全文」里的 `fetch_fulltext` / `attach_file` / `delete_file`。
 
+> `terms` 是**论文级**关键词，`source` 只记来源（card/tag），不做项目隔离；同义词先不自动合并——
+> 打之前用 `query_terms` 看看已有词。加词/删词会让画像变 stale，要排序前先 `recompute_weights`。
+>
 > `skip_paper(skipped=false)` 可以取消「不感兴趣」；标记时记的那条负向信号留在账本里（只追加），
 > 取消不会自动抵消它——要抵消就靠后续真实的 star / download 行为。
 >
@@ -219,7 +224,7 @@ set_config(key="half_life_days", value=45)
 > 实测旧版近一个月零点击，且 `view`/`outbound`/`download` 三个自动埋点已经覆盖了
 > "读没读"这件事。别指望用户去维护已读状态。
 
-合计：18 读 + 23 写 = 41。
+合计：19 读 + 24 写 = 43。
 
 ## 5. 回执与错误
 

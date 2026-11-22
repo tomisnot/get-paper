@@ -514,6 +514,49 @@ def build_commands(ctx: Context, software) -> list[str]:
                               ["arxiv_id", "kind", "removed"]),
     ), delete_file)
 
+    # ------------------------------------------------------------------ 关键词（同一套标签）
+    def _split_terms(text: str) -> list[str]:
+        return [part.strip() for part in (text or "").replace("，", ",").split(",")
+                if part.strip()]
+
+    def tag_paper(arxiv_id: str, terms: str = "", remove: str = "") -> CommandResult:
+        """加/删论文关键词。**加法语义**：没提的不会丢；删必须显式 remove。"""
+        aid = base_id(arxiv_id)
+        paper = repo.paper(aid)
+        if paper is None:
+            raise MechaError(f"库里没有 {aid}", kind="not_found", hint="先 fetch_paper")
+        add = _split_terms(terms)
+        drop = _split_terms(remove)
+        if not add and not drop:
+            raise MechaError("没有要加或删的关键词", kind="bad_params",
+                             hint="terms='里德堡, XY模型' 或 remove='旧词'")
+        before = repo.terms_of(aid)
+        added = repo.add_terms(aid, add, source="tag")
+        removed = repo.remove_terms(aid, drop)
+        after = repo.terms_of(aid)
+        repo.record(op="tags.update", target=aid, actor=_actor(),
+                    before={"terms": before},
+                    after={"terms": after, "added": added, "removed": removed})
+        return _ok(arxiv_id=aid, terms=after, added=added, removed=removed,
+                   count=len(after), hint="关键词是检索/画像的参考特征，不覆盖 arXiv 分类")
+
+    register(define_command(
+        name="tag_paper", scope=("library",), side_effect=True,
+        description="给论文加/删关键词（也就是标签）。入库时和任务中是**同一套**；"
+                    "加法语义，删必须显式 remove。",
+        parameters=_schema({"arxiv_id": _ID,
+                            "terms": {"type": "string",
+                                      "description": "要加的词，逗号分隔（可中文逗号）"},
+                            "remove": {"type": "string",
+                                       "description": "要删的词，逗号分隔"}},
+                           ["arxiv_id"]),
+        output_schema=_out({"arxiv_id": {"type": "string"},
+                               "terms": {"type": "array"},
+                               "added": {"type": "array"},
+                               "removed": {"type": "array"}},
+                              ["arxiv_id", "terms", "added", "removed"]),
+    ), tag_paper)
+
     # ------------------------------------------------------------------ 读过的凭证
     def write_card(arxiv_id: str, tldr: str | None = None, problem: str | None = None,
                    method: str | None = None, results: str | None = None,
@@ -556,7 +599,8 @@ def build_commands(ctx: Context, software) -> list[str]:
     register(define_command(
         name="write_card", scope=("library",), side_effect=True,
         description="给一篇论文写卡：五段摘要 + 关键词。**只改给出的字段**，"
-                    "没给的保持原样；要清空某一段就显式传空字符串。卡是「读过摘要」的物证。",
+                    "没给的保持原样；要清空某一段就显式传空字符串。卡是「读过摘要」的物证。"
+                    "terms 会**并入**论文关键词（不删旧词）；要删词用 tag_paper(remove=…)。",
         parameters=_schema({"arxiv_id": _ID,
                             "tldr": {"type": "string", "description": "一句话总括"},
                             "problem": {"type": "string"}, "method": {"type": "string"},

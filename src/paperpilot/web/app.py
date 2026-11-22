@@ -369,6 +369,13 @@ def create_app(stack: Stack) -> FastAPI:
             target.unlink(missing_ok=True)
         return redirect(f"/papers/{arxiv_id}", msg)
 
+    @app.post("/papers/{arxiv_id}/terms")
+    def update_terms(arxiv_id: str, add: str = Form(""), remove: str = Form("")):
+        msg = run(request=None, name="tag_paper",
+                  args={"arxiv_id": arxiv_id, "terms": add.strip(),
+                        "remove": remove.strip()})
+        return redirect(f"/papers/{arxiv_id}", msg)
+
     @app.get("/papers/{arxiv_id}/file/{kind}")
     def serve_paper_file(arxiv_id: str, kind: str, download: int = 0):
         row = repo.file(arxiv_id, kind)

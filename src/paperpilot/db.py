@@ -93,6 +93,15 @@ CREATE TABLE IF NOT EXISTS paper_files (
 );
 CREATE INDEX IF NOT EXISTS ix_files_sha ON paper_files(sha256);
 
+CREATE TABLE IF NOT EXISTS paper_terms (
+    paper_id INTEGER NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    term     TEXT    NOT NULL,
+    source   TEXT    NOT NULL DEFAULT 'card',
+    added_at TEXT    NOT NULL,
+    PRIMARY KEY (paper_id, term)
+);
+CREATE INDEX IF NOT EXISTS ix_terms_term ON paper_terms(term);
+
 CREATE TABLE IF NOT EXISTS drafts (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     kind       TEXT NOT NULL CHECK (kind IN ('linear', 'network')),
@@ -310,7 +319,31 @@ def init_db(conn: sqlite3.Connection) -> None:
                  "content TEXT NOT NULL, operation_id TEXT NOT NULL DEFAULT '',"
                  "created_at TEXT NOT NULL, PRIMARY KEY(kind, identity, revision))")
     _finish_events_migration(conn)
+    _seed_terms(conn)
     conn.commit()
+
+
+def _seed_terms(conn) -> None:
+    """把旧 cards.terms 灌进 paper_terms（一次性；之后由 write_card / tag_paper 维护）。"""
+    marker = conn.execute(
+        "SELECT value FROM app_settings WHERE key='terms.seeded'").fetchone()
+    if marker:
+        return
+    for row in conn.execute("SELECT paper_id, terms, written_at FROM cards").fetchall():
+        try:
+            terms = json.loads(row["terms"] or "[]")
+        except (TypeError, ValueError):
+            terms = []
+        for item in terms:
+            term = item.get("canonical") if isinstance(item, dict) else str(item)
+            term = " ".join((term or "").split()).strip()
+            if term:
+                conn.execute(
+                    "INSERT OR IGNORE INTO paper_terms (paper_id, term, source, added_at)"
+                    " VALUES (?,?,?,?)",
+                    (row["paper_id"], term, "card", row["written_at"]))
+    conn.execute("INSERT OR REPLACE INTO app_settings (key, value)"
+                 " VALUES ('terms.seeded','1')")
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> set[str]:

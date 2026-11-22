@@ -92,36 +92,56 @@ def build_tools(ctx: Context, software, *, policy=None, side: str = "ai") -> Too
         return view
 
     # ------------------------------------------------------------------ 读
-    def _query(limit: int = 20, offset: int = 0) -> dict:
+    def _query(limit: int = 20, offset: int = 0, term: str = "") -> dict:
         # 页大小就锁在体积闸的 KEEP 上：这样 `next_offset` 与真正返回的条数**永远一致**，
         # 不会出现"我回了 20 条却让你从 100 续读"的错位。
         limit = max(1, min(KEEP, int(limit)))
         offset = max(0, int(offset))
-        rows = repo.list_papers(limit=limit, offset=offset)
-        total = repo.count_papers()
-        out = {"total": total, "offset": offset, "papers": [_brief(p) for p in rows]}
+        term = (term or "").strip()
+        rows = repo.list_papers(limit=limit, offset=offset, term=term)
+        total = repo.count_papers(term=term)
+        terms = repo.terms_map([p["arxiv_id"] for p in rows])
+        papers = [{**_brief(p), "terms": terms.get(p["arxiv_id"], [])} for p in rows]
+        out = {"total": total, "offset": offset, "papers": papers}
         if offset + len(rows) < total:
             out["next_offset"] = offset + len(rows)
             out["where"] = f"还有 {total - offset - len(rows)} 篇没回；再调 offset=… 续读"
         return out
 
     read_tool(
-        name="query_papers", description="按发布日期倒序列出库内论文（分页：每页最多 20，续读用 next_offset）。",
+        name="query_papers", description="按发布日期倒序列出库内论文（分页：每页最多 20，续读用 next_offset）；"
+                                        "可按关键词过滤。",
         parameters={"limit": {"type": "integer", "description": "每页条数（默认 20，上限 20）",
                                "default": 20},
                     "offset": {"type": "integer", "description": "从第几条开始（续读用上次的 next_offset）",
-                               "default": 0}},
+                               "default": 0},
+                    "term": {"type": "string",
+                             "description": "只看带这个关键词的论文；省略则全库"}},
         required=["papers", "total"], execute=_query)
 
     def _search(query: str = "", limit: int = 30) -> dict:
         papers = repo.search(query, limit=int(limit))
-        return {"count": len(papers), "papers": [_brief(p) for p in papers]}
+        terms = repo.terms_map([p["arxiv_id"] for p in papers])
+        out = [{**_brief(p), "terms": terms.get(p["arxiv_id"], [])} for p in papers]
+        return {"count": len(out), "papers": out}
 
     read_tool(
-        name="search_papers", description="库内检索（标题 / 摘要 / 编号）。",
+        name="search_papers", description="库内检索（标题 / 摘要 / 编号 / 关键词）。",
         parameters={"query": {"type": "string", "default": ""},
                     "limit": {"type": "integer", "default": 30}},
         required=["papers", "count"], execute=_search)
+
+    def _query_terms(q: str = "", limit: int = 50) -> dict:
+        limit = max(1, min(int(limit), 200))
+        terms = repo.terms_counts(q, limit=limit)
+        return {"count": len(terms), "terms": terms}
+
+    read_tool(
+        name="query_terms", description="列出库里已有的关键词和篇数。**先查再打**，别给同一个概念造同义词。",
+        parameters={"q": {"type": "string", "description": "按子串过滤；省略列全部"},
+                    "limit": {"type": "integer", "description": "最多几条（默认 50，上限 200）",
+                              "default": 50}},
+        required=["terms", "count"], execute=_query_terms)
 
     def _read_paper(arxiv_id: str) -> dict:
         view = _require_paper(arxiv_id)

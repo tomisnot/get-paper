@@ -35,7 +35,6 @@
       {% for label, key in [("问题", "problem"), ("方法", "method"), ("结论", "results"), ("贡献", "novelty")] %}
         {% if paper.card[key] %}<div class="kv"><b>{{ label }}</b>{{ paper.card[key] }}</div>{% endif %}
       {% endfor %}
-      {% if paper.card.terms %}<div class="terms">{% for term in paper.card.terms %}<span class="chip">{{ term }}</span>{% endfor %}</div>{% endif %}
       <div class="muted small">写于 {{ paper.card.written_at | fmt }} · {{ paper.card.model }}</div>
     {% else %}
       <p class="muted">这篇还没建卡。在对话框里说「给 {{ paper.arxiv_id }} 建卡」，AI 读完摘要会写一份。</p>
@@ -93,6 +92,20 @@
     <a class="btn ghost" href="/papers/{{ paper.arxiv_id }}/text">读文本</a>
     {% endif %}
   </div>
+</section>
+
+<section class="card">
+  <h2>关键词 <span class="muted small">AI 入库/任务中打的；参考用，不覆盖 arXiv 分类</span></h2>
+  {% if paper.terms %}
+  <div class="terms">{% for term in paper.terms %}<span class="chip">{{ term }}</span>{% endfor %}</div>
+  {% else %}
+  <p class="muted">还没有关键词。写卡时的 terms、或对话里说「给这篇加标签」都会进这里。</p>
+  {% endif %}
+  <form method="post" action="/papers/{{ paper.arxiv_id }}/terms" class="row" style="margin-top:10px;">
+    <input name="add" placeholder="加词，逗号分隔，如 里德堡, XY模型">
+    <input name="remove" placeholder="删词（可选）">
+    <button class="ghost">更新</button>
+  </form>
 </section>
 
 <section class="card">
