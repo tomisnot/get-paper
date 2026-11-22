@@ -140,11 +140,19 @@ def build_tools(ctx: Context, software, *, policy=None, side: str = "ai") -> Too
     def _read_paper(arxiv_id: str) -> dict:
         view = _require_paper(arxiv_id)
         view["notes"] = repo.notes(view["arxiv_id"])
+        # 全文文件的绝对路径交给 AI：它有自己的文件工具，读什么、怎么读由它决定。
+        # 端口仍然只住端口文件，不在这里暴露。
+        store = files_lib.FileStore(Path(settings.data_dir).resolve() / "files")
+        for item in view.get("files", []):
+            path = store.path(item["sha256"])
+            item["path"] = str(path)
+            item["exists"] = path.is_file()
         return {"paper": view}
 
     read_tool(
         name="read_paper", description="一篇论文的全部状态：元数据、卡、人的状态、笔记、进过哪些草稿、"
-                                      "已保存的全文文件。",
+                                      "已保存的全文文件。files 里带**本地绝对 path**（AI 可直接用自己的"
+                                      "文件工具读）与 exists。",
         parameters={"arxiv_id": {"type": "string"}}, required=["paper"],
         inputs=["arxiv_id"], execute=_read_paper)
 
@@ -155,15 +163,16 @@ def build_tools(ctx: Context, software, *, policy=None, side: str = "ai") -> Too
             raise MechaError(f"{view['arxiv_id']} 还没有可读的 TXT 全文", kind="no_fulltext",
                              hint="用户明确要全文时再 fetch_fulltext(arxiv_id=…, kinds='pdf,html,txt')；"
                                   "或把文件放进 data/inbox 后用 paper_file(action='attach')")
-        raw = files_lib.FileStore(Path(settings.data_dir) / "files").read(row["sha256"])
+        store = files_lib.FileStore(Path(settings.data_dir).resolve() / "files")
+        raw = store.read(row["sha256"])
         window = files_lib.text_window(raw.decode("utf-8", "replace"), offset, limit)
         return {"arxiv_id": view["arxiv_id"], **window,
                 "file": {"version": row["version"], "bytes": row["bytes"],
-                         "stale": row["stale"]}}
+                         "stale": row["stale"], "path": str(store.path(row["sha256"]))}}
 
     read_tool(
-        name="read_text", description="按字符窗口读一篇的 TXT 全文。没有全文时直接说没有，"
-                                      "不要假装读过。",
+        name="read_text", description="按字符窗口读 TXT 的兜底接口。优先用 read_paper.files 的"
+                                      "path 自己读；这里只适合想少读一点、或工具打不开文件时。",
         parameters={"arxiv_id": {"type": "string"},
                     "offset": {"type": "integer", "default": 0},
                     "limit": {"type": "integer", "default": 20000}},

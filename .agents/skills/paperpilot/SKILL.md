@@ -186,7 +186,7 @@ set_config(key="half_life_days", value=45)
 | `read_status()` | 库规模、卡数、收藏、草稿、边、扫描天数 |
 | `find_papers(query?, term?, limit, offset)` | 找论文：query 搜标题/摘要/编号/关键词/**卡的五段**；term 只看带这个词的；都不给就按发布日列 |
 | `query_terms(q, limit)` | 已有词、篇数、别名；打标签前先查 |
-| `read_paper(arxiv_id)` | 一篇的全部状态：卡、人的状态、笔记、草稿、全文、关键词 |
+| `read_paper(arxiv_id)` | 一篇的全部状态：卡、人的状态、笔记、草稿、全文、关键词；files 带 `path`/`exists`，可直接用自己的文件工具读 |
 | `read_profile(top)` | 三维权重、衰减读数、熵、锚点、信号计数 |
 | `drafts(ident?, kind?)` | 给 ident 读一份（带卡与收藏态）；不给就列清单＋每页默认 |
 | `score_papers(arxiv_ids, days, limit)` | 按画像排序（0~1 + 为什么） |
@@ -197,7 +197,7 @@ set_config(key="half_life_days", value=45)
 | `read_activity(limit, op, actor)` | 事件流（仪表盘同源） |
 | `read_config()` | 当前配置＋可写键＋信号权重 |
 | `read_write_authority()` | 当前写权：此刻谁能写、要不要人开闸（被拒后先查它，别盲撞） |
-| `read_text(arxiv_id, offset?, limit?)` | 按字符窗口读 TXT；没有就说没有，别假装读过 |
+| `read_text(arxiv_id, offset?, limit?)` | 读 TXT 的兜底；优先用 `read_paper.files.path` 自己读 |
 
 ### 写（18，含抓取与全文）
 上面「抓取」四个，加上：
@@ -271,7 +271,8 @@ set_config(key="half_life_days", value=45)
 3. **一篇都没卡就落稿。** 体检会列出来，但你更应该自己先补。
 4. **按关键词抓分类。** 日报式全量召回用 `fetch_papers`；关键词是 `fetch_query`。
 5. **重复扫同一窗口。** 先 `scanned_days` 对账。
-6. **把端口/路径写进回答。** 端口只住端口文件，不给人看也不给模型看。
+6. **把端口写进回答。** 端口只住端口文件，不给人看也不给模型看。全文文件的 `path` 是给 AI 读的
+   （`read_paper.files`），但别把它当用户操作说明贴进回答。
 7. **自己算分数。** 用 `score_papers`；权重口径归代码，不归你的直觉。
 8. **忘了画像会衰减。** 30 天半衰期，读数是衰减后的；引用旧印象排序会跑偏。
 9. **把 `sample` 当排序。** 它是抽样；排序是 `score_papers`。

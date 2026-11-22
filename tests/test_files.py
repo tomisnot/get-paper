@@ -63,6 +63,13 @@ def test_fetch_fulltext_is_opt_in_and_readable(stack, paper, monkeypatch):
     assert not read["is_error"], read
     assert "Hello full text" in read["value"]["text"]
     assert "bad()" not in read["value"]["text"]
+    assert Path(read["value"]["file"]["path"]).is_file()
+
+    view = stack.tools.execute("read_paper", {"arxiv_id": aid})["value"]["paper"]
+    pdf = next(item for item in view["files"] if item["kind"] == "pdf")
+    assert pdf["exists"] is True
+    assert Path(pdf["path"]).is_file()
+    assert Path(pdf["path"]).read_bytes()[:4] == b"%PDF"
 
     again = stack.invoke("fetch_fulltext",
                          {"arxiv_id": aid, "kinds": "pdf,html,txt"}, side="ai")
