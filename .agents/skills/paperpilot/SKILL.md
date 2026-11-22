@@ -3,7 +3,7 @@ name: paperpilot
 description: >-
   PaperPilot（新架构）操作纪律。当需要抓 arXiv 入库、按兴趣画像排序、读论文摘要写卡、
   把结果写成「草稿」给 Web 看、查引文脉络、抽样打破信息茧房、调画像或配置时读它。
-  含开工前四样、五个工作流、36 个工具的分组与回执读法、写权与作用域、以及十条常见误区。
+  含开工前四样、五个工作流、37 个工具的分组与回执读法、写权与作用域、以及十条常见误区。
 ---
 
 # PaperPilot 操作纪律（AI 面）
@@ -63,6 +63,8 @@ write_linear(title="1019-1024", entries=[{"arxiv_id": "…", "why": "…"}])
 顺序不能反：**先排序 → 再逐篇读 → 再建卡 → 最后落稿**。
 回执里的 `checkup.no_card` 必须为空，否则回去补卡。
 
+`write_card` 是**增量**的：只改你给出的字段，没给的保持原样；要清空某一段就显式传空字符串。
+
 **两条写命令都默认增量**（`mode="merge"`）：评完一批就先发一批，不用等全评完；
 再发下一批时按 `arxiv_id` / 节点 `id` 认人，**没提到的条目不动**。
 要删必须写进 `remove=[…]`——"这次没写"不等于"删掉"。整份重来才用 `mode="replace"`。
@@ -118,8 +120,8 @@ set_config(key="half_life_days", value=45)
   点「⬇ PDF」= `download`（权最重 1.0）。这三个不需要你补。
 - **什么时候该你声明**：用户口头说"这篇我很感兴趣"、"这个不用给我看了"，
   而页面上又没对应操作时——用 `source="declared"`，和实测信号区分开。
-- **信号是账本，权重是推导物**：读画像时会自动对账（账本 seq 涨了才重放，没涨直接跳过），所以**点完反馈直接看画像就是新的**；`recompute_weights` 只在你
-  手工改了口径、或想让事件流多一条审计记录时才需要跑。
+- **信号是账本，权重是推导物**：读画像**不会**自动重算。`read_profile` / `score_papers` / `sample` 会回 `profile_stale` 与 `new_signals`；
+  喂完反馈、要按新口味排序之前，先调一次 `recompute_weights`。画像池页面会显示"有 N 条新反馈还没算进去"。
 - 锚点是手工权重：不衰减、不参与重算。用户说"这个方向我永远关心"就钉一个。
 - **单字泛词不进画像**：`model` / `light` / `quantum` 这类在每篇里都出现的词会被
   `is_generic_term` 过滤掉（它们只能给全库加常数，区分不了论文）。短语一律放行。
@@ -133,9 +135,9 @@ set_config(key="half_life_days", value=45)
 
 两条写命令**按 kind 分家**（没有 `write_draft` 这个合并形态）：
 
-- `write_linear(title, entries, note?, draft_id?, mode?, remove?)`
+- `write_linear(title, entries, note?, draft_id?, mode?, remove?, expected_revision?)`
   条目：`{"arxiv_id":"…","why":"…","group":"可选"}`
-- `write_network(title, nodes, edges, layout?, note?, draft_id?, mode?, remove?)`
+- `write_network(title, nodes, edges, layout?, note?, draft_id?, mode?, remove?, expected_revision?)`
   节点：`{"id","kind","label","arxiv_id","parent","shape","rank"}`
   边：`{"src","dst","label","style","arrow"}`
   `kind` ∈ {paper, text, note, group, badge}，**只决定缺省样式**；见 W3 的表。
@@ -148,6 +150,7 @@ set_config(key="half_life_days", value=45)
 - **删除必须显式** `remove=["…"]`——"这次没写"≠"删掉"；
 - 整份重来才用 `mode="replace"`；
 - 省略 `draft_id` 时按 `title` 找同名草稿。
+- `read_draft` 会回 `revision`；写/改名/删除时可以带 `expected_revision`。依据过期会被拒（`revision_conflict`），**不会静默覆盖**别人已提交的改动——先重读再改。
 
 所以**不要攒**：评完一批就发一批，中途断了只丢一批，不会整份失败。
 
@@ -162,7 +165,7 @@ set_config(key="half_life_days", value=45)
 
 **它只报不拦**——但你要把前三项当红灯看。
 
-## 4. 工具表（36 个）
+## 4. 工具表（37 个）
 
 ### 抓取（3）
 | 工具 | 用途 |
@@ -171,7 +174,7 @@ set_config(key="half_life_days", value=45)
 | `fetch_query(queries, days, windows, limit)` | 短语扫（OR） |
 | `fetch_paper(arxiv_id)` | 单篇拉入（幂等） |
 
-### 读（16）
+### 读（17）
 | 工具 | 用途 |
 |---|---|
 | `read_status()` | 库规模、卡数、收藏、草稿、边、扫描天数 |
@@ -188,8 +191,9 @@ set_config(key="half_life_days", value=45)
 | `related_papers / upstream_clusters` | 共引相似 / 领域源头 |
 | `read_activity(limit, op, actor)` | 事件流（仪表盘同源） |
 | `read_config()` | 当前配置＋可写键＋信号权重 |
+| `read_write_authority()` | 当前写权：此刻谁能写、要不要人开闸（被拒后先查它，别盲撞） |
 
-### 写（19，含抓取三件套）
+### 写（20，含抓取三件套）
 `write_card`、`record_signal`、`star_paper`、`mark_read`、`skip_paper`、`add_note`、
 `recompute_weights`、`add_anchor`、`remove_anchor`、`write_linear`、`write_network`、
 `rename_draft`、
@@ -200,7 +204,7 @@ set_config(key="half_life_days", value=45)
 > 实测旧版近一个月零点击，且 `view`/`outbound`/`download` 三个自动埋点已经覆盖了
 > "读没读"这件事。别指望用户去维护已读状态。
 
-合计：16 读 + 19 写 = 35。
+合计：17 读 + 20 写 = 37。
 
 ## 5. 回执与错误
 
@@ -209,6 +213,7 @@ set_config(key="half_life_days", value=45)
   看到它就说明"还有更多"，按 `where` 指的路走（续读 / 缩参数 / 去面板）。
 - **能续读的会给 `next_offset`**（如 `query_papers`）；拿它当 `offset` 再调一次即可，零重叠零空洞。
 - **写回执末尾常有 `hint`**：那是"下一步该调什么"，照着做比自己想快。
+- **画像读数带 `profile_stale` / `new_signals`**（`read_profile` 的 `profile` 里也有 `stale` / `new_signals`）：为真说明有反馈还没算进画像。
 - **失败**：`{"ok": false, "error": {"message", "info": {"kind", "hint", "suggest"}}}`，
   MCP 层 `isError=true`。**先读 `hint`**，它一般就写着下一步怎么做。
 - 走**聚合端点**时，`message` 前面会被框架加上「软件 GP 的 xxx 失败：」——那是编排层加的，
@@ -234,7 +239,7 @@ set_config(key="half_life_days", value=45)
 - 出厂 `open`：**人和 AI 都能写**（这是这个软件的设计，不是疏漏）。
 - 六个作用域：`library` / `fetch` / `drafts` / `profile` / `citations` / `config`。
   没授予的工具**不会投影给你**（看不见，不是调用时才拒）。
-- 被拒时不要换着法子绕；把 `hint` 原样告诉用户。
+- 被拒时**先调 `read_write_authority`** 看此刻谁能写（只读、不落账），再决定等用户切还是换做法；不要换着法子绕，把 `hint` 原样告诉用户。
 
 ## 7. 页面上有什么（你写的东西长什么样）
 
@@ -243,14 +248,14 @@ set_config(key="half_life_days", value=45)
 | 线性 `/` | 左侧草稿栏（点标题打开那一条，`?draft=<id>`）＋条目卡片 |
 | 网络 `/network` | 左侧草稿栏＋关系图 |
 | 画像池 `/profile` | 三维权重、熵、锚点增删 |
-| 仪表盘 `/dashboard` | 事件流、库规模、信号漏斗 |
+| 仪表盘 `/dashboard` | 最近操作（可点进操作详情）、事件流、库规模、信号漏斗 |
 | 设置 `/settings` | 草稿管理（改名/删/设默认）、参数、写权 |
 
-叶子页 `/papers/{id}` 摊开一篇论文的全部状态。页面上的每个写操作也走同一条命令门。
+叶子页 `/papers/{id}` 摊开一篇论文的全部状态；`/operations/{id}` 摊开一笔操作的全部已提交事实与结果引用。页面上的每个写操作也走同一条命令门。
 
 ## 8. 十条常见误区
 
-1. **把草稿当笔记本。** 草稿是**一次需求的快照**；要改就整份重写，不要指望"追加"。
+1. **把草稿当笔记本。** 草稿是**一次需求的快照**；要改条目用增量（只发改动 + `remove`），不要把它当累积历史的笔记本。
 2. **没读就写 why。** 那是编的。先 `read_paper`，再写卡，再写 why。
 3. **一篇都没卡就落稿。** 体检会列出来，但你更应该自己先补。
 4. **按关键词抓分类。** 日报式全量召回用 `fetch_papers`；关键词是 `fetch_query`。

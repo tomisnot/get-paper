@@ -17,6 +17,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import json
 import re
 
 from fastapi import FastAPI, Form, Request
@@ -84,12 +85,21 @@ def _md(text) -> Markup:
     return Markup(html)
 
 
+def _short(value, limit: int = 160) -> str:
+    """把事件里的 before/after 压成一行：表格里要看得出"改了什么"，又不吃掉版面。"""
+    if value is None:
+        return ""
+    text = json.dumps(value, ensure_ascii=False, default=str)
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
 def create_app(stack: Stack) -> FastAPI:
     app = FastAPI(title="PaperPilot")
     app.mount("/static", StaticFiles(directory=str(HERE / "static")), name="static")
     TEMPLATES.env.filters["fmt"] = _fmt
     TEMPLATES.env.filters["md"] = _md
     TEMPLATES.env.filters["tex"] = _tex
+    TEMPLATES.env.filters["short"] = _short
 
     repo, settings = stack.repo, stack.settings
 
@@ -127,6 +137,47 @@ def create_app(stack: Stack) -> FastAPI:
         return {"drafts": items, "current": current["id"] if current else None,
                 "base": "/" if kind == "linear" else "/network",
                 "kind_label": "线性" if kind == "linear" else "网络"}
+
+    def _target_link(target: str) -> tuple[str, str]:
+        """事件目标 → (站内链接, 显示名)：论文用编号，草稿用标题；认不出就只回原文。"""
+        if not target:
+            return "", ""
+        if repo.paper(target):
+            return f"/papers/{target}", target
+        draft = repo.draft(target)
+        if draft:
+            base_path = "/network" if draft["kind"] == "network" else "/"
+            return f"{base_path}?draft={draft['id']}", draft["title"]
+        return "", target
+
+    def _target_href(target: str) -> str:
+        return _target_link(target)[0]
+
+    def recent_operations(limit: int = 30) -> dict:
+        """最近操作：框架负责"有哪些操作"，项目账本负责"这句话怎么说"。
+
+        取 operation_id 列表用 `monitor.list_operations`；每行的动作/对象/成败用
+        一次 SQL 从 events 归并（`repo.operation_labels`），避免逐条查询。
+        """
+        try:
+            page = stack.software.monitor.list_operations(
+                limit=max(1, min(200, int(limit))))
+        except Exception as exc:                      # noqa: BLE001 —— 读面故障要照实显示
+            return {"operations": [], "coverage": {}, "next_before_seq": None,
+                    "has_more": False, "error": str(exc)}
+        labels = repo.operation_labels(
+            [row.get("operation_id", "") for row in page["operations"]])
+        operations = []
+        for row in page["operations"]:
+            label = labels.get(row["operation_id"], {})
+            href, target_label = _target_link(
+                label.get("target_label") or row.get("target", ""))
+            operations.append({**row,
+                               "action": label.get("action") or row.get("event", ""),
+                               "target_label": target_label,
+                               "href": href,
+                               "ok": label.get("ok")})
+        return {**page, "operations": operations}
 
     def card_of(kind: str, draft: dict | None) -> list[dict]:
         if draft is None or kind != "linear":
@@ -174,8 +225,10 @@ def create_app(stack: Stack) -> FastAPI:
 
     # ---------------------------------------------------------------- 仪表盘
     @app.get("/dashboard", response_class=HTMLResponse)
-    def dashboard(request: Request, op: str = "", actor: str = "", limit: int = 80):
+    def dashboard(request: Request, op: str = "", actor: str = "", limit: int = 80,
+                  recent: int = 30):
         events = repo.events(limit=int(limit), op_prefix=op, actor=actor)
+        operations = recent_operations(recent)
         counts = {
             "papers": repo.count_papers(),
             "cards": repo.conn.execute("SELECT COUNT(*) c FROM cards").fetchone()["c"],
@@ -190,7 +243,32 @@ def create_app(stack: Stack) -> FastAPI:
             " ORDER BY c DESC").fetchall()
         return render(request, "dashboard.html", events=events, counts=counts,
                       signals=[{"op": r["op"], "count": r["c"]} for r in signals],
+                      operations=operations["operations"],
+                      operations_error=operations.get("error", ""),
+                      operations_coverage=operations.get("coverage") or {},
+                      has_more=operations.get("has_more"),
                       op=op, actor=actor, mode=stack.mode)
+
+    # ---------------------------------------------------------------- 操作（叶子页）
+    @app.get("/operations/{operation_id}", response_class=HTMLResponse)
+    def operation_detail(request: Request, operation_id: str):
+        """一笔操作的全部已提交事实：谁、何时、改了什么、产出哪个对象。"""
+        try:
+            facts = stack.software.monitor.query_operation(operation_id)
+        except Exception as exc:                      # noqa: BLE001
+            facts = {"history": {"events": [], "coverage": {}},
+                     "result_refs": [], "runs": [],
+                     "faults": [{"source": "monitor", "error": str(exc)}]}
+        events = [{"seq": event["seq"], "ts": event["ts"], "op": event["op"],
+                   "actor": event["actor"], "role": event.get("role", ""),
+                   "target": event["target"], "detail": _short(event.get("after")),
+                   "href": _target_href(event["target"])}
+                  for event in facts.get("history", {}).get("events", [])]
+        return render(request, "operation.html", operation_id=operation_id,
+                      operation=facts.get("operation") or {}, events=events,
+                      result_refs=facts.get("result_refs") or [],
+                      faults=facts.get("faults") or [],
+                      coverage=facts.get("history", {}).get("coverage") or {})
 
     # ---------------------------------------------------------------- 设置
     @app.get("/settings", response_class=HTMLResponse)
@@ -223,6 +301,10 @@ def create_app(stack: Stack) -> FastAPI:
         if result.get("is_error"):
             info = (result.get("error") or {}).get("info") or {}
             hint = info.get("hint") or ""
+            if info.get("kind") == "revision_conflict":
+                conflict = (result.get("value") or {}).get("conflict") or {}
+                return (f"{name} 被拒绝：对象已被改动（当前修订 "
+                        f"{conflict.get('actual_revision', '?')}），刷新页面后再决定")
             return f"{name} 被拒绝：{info.get('kind', '')} {hint}".strip()
         return ""
 
@@ -269,14 +351,17 @@ def create_app(stack: Stack) -> FastAPI:
         return redirect(next_url or f"/papers/{arxiv_id}", msg)
 
     @app.post("/drafts/{draft_id}/delete")
-    def delete_draft(draft_id: int):
-        msg = run(request=None, name="delete_draft", args={"draft_id": draft_id})
+    def delete_draft(draft_id: int, expected_revision: int | None = Form(None)):
+        msg = run(request=None, name="delete_draft",
+                  args={"draft_id": draft_id, "expected_revision": expected_revision})
         return redirect("/settings", msg)
 
     @app.post("/drafts/{draft_id}/rename")
-    def rename_draft(draft_id: int, title: str = Form(...)):
+    def rename_draft(draft_id: int, title: str = Form(...),
+                     expected_revision: int | None = Form(None)):
         msg = run(request=None, name="rename_draft",
-                  args={"draft_id": draft_id, "title": title.strip()})
+                  args={"draft_id": draft_id, "title": title.strip(),
+                        "expected_revision": expected_revision})
         return redirect("/settings", msg)
 
     @app.post("/settings/default")

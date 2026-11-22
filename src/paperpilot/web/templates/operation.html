@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block title %}操作 · PaperPilot{% endblock %}
+{% block content %}
+<div class="pagehead">
+  <h1>操作</h1>
+  <div class="sub">{{ operation_id }}</div>
+</div>
+
+{% if operation %}
+<div class="stats">
+  <div class="stat"><b>{{ operation.actor or "—" }}</b><span>谁</span></div>
+  <div class="stat"><b>{{ operation.name or "—" }}</b><span>动作</span></div>
+  <div class="stat"><b>{{ operation.source or "—" }}</b><span>来源</span></div>
+</div>
+{% if operation.reason %}<p class="muted">理由：{{ operation.reason }}</p>{% endif %}
+{% endif %}
+
+<section class="card">
+  <h2>已提交事实（{{ events | length }}）</h2>
+  {% if events %}
+  <table>
+    <tr><th class="num">#</th><th>时间</th><th>谁</th><th>做了什么</th><th>对象</th><th>角色</th><th>细节</th></tr>
+    {% for event in events %}
+    <tr>
+      <td class="num">{{ event.seq }}</td>
+      <td class="muted">{{ event.ts | fmt }}</td>
+      <td>{{ event.actor }}</td>
+      <td>{{ event.op }}</td>
+      <td>{% if event.href %}<a href="{{ event.href }}">{{ event.target }}</a>{% else %}{{ event.target }}{% endif %}</td>
+      <td class="muted">{{ event.role }}</td>
+      <td class="muted small">{{ event.detail }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}
+    <p class="muted">这笔操作没有已提交的事实（可能已随账本裁剪，或这个 id 不存在）。</p>
+  {% endif %}
+</section>
+
+{% if result_refs %}
+<section class="card">
+  <h2>结果引用（{{ result_refs | length }}）</h2>
+  <table>
+    <tr><th>类型</th><th>id</th><th class="num">修订</th><th>来源操作</th></tr>
+    {% for ref in result_refs %}
+    <tr>
+      <td>{{ ref.kind }}</td>
+      <td>{{ ref.id }}</td>
+      <td class="num">{{ ref.revision if ref.revision is not none else "" }}</td>
+      <td class="muted small">{{ ref.operation_id or "" }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+</section>
+{% endif %}
+
+{% if faults %}
+<section class="card">
+  <h2>读取故障</h2>
+  {% for fault in faults %}<p class="muted small">{{ fault.source }}：{{ fault.error }}</p>{% endfor %}
+</section>
+{% endif %}
+
+<p><a class="btn ghost" href="/dashboard">← 回仪表盘</a></p>
+{% endblock %}
+{% block foot %}{{ events | length }} 条事实{% endblock %}

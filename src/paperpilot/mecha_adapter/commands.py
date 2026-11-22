@@ -7,7 +7,9 @@ operation_id、审计），工具只是它的投影。写权检查发生在任�
 
 from __future__ import annotations
 
+import inspect
 import json
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 from mecha.commands import CommandResult, define_command
@@ -19,6 +21,7 @@ from .. import scoring
 from ..arxiv_client import ArxivError
 from ..context import Context
 from ..ids import base_id
+from ..repo import RevisionConflict
 from . import config as config_mod
 from .args import command_handler as _handler_adapter
 from .params import describe
@@ -69,12 +72,94 @@ def _network_errors(fn):
     return wrapper
 
 
+#: 会带"读基"（草稿修订依据）的写命令。
+DRAFT_WRITE_COMMANDS = ("write_linear", "write_network", "rename_draft", "delete_draft")
+
+#: 先做网络请求、再单独提交一个数据库批次的命令。
+#: 它们不套命令级事务：网络等待不能占着数据库事务（框架的同一纪律）。
+NETWORK_COMMANDS = ("fetch_paper", "fetch_papers", "fetch_query",
+                    "sync_citations", "sync_cited_by")
+
+
+def input_basis(name: str, args: dict) -> dict | None:
+    """草稿类写命令的 InputRef：调用方带了 `expected_revision` 才记。
+
+    不建运行记录也会落进 `execution.started` 的事实里，于是"这次写基于哪一版"
+    在操作页上看得见。没有依据就不编一个。
+    """
+    if name not in DRAFT_WRITE_COMMANDS:
+        return None
+    revision = args.get("expected_revision")
+    if revision is None:
+        return None
+    try:
+        revision = int(revision)
+    except (TypeError, ValueError):        # 由命令层给出可教学的参数错误，这里不抢答
+        return None
+    identity = args.get("draft_id") or args.get("title") or ""
+    return {"kind": "gp_draft", "id": str(identity), "revision": revision}
+
+
+def _declare_defaults(spec, handler):
+    """把 handler 上**非 None** 的默认值写进参数声明。
+
+    为什么要有这一层：mecha 的"显式 null ⇒ 丢键、让真默认生效"只认**声明里的
+    `default`**（包装器会遮死 handler 签名，框架不允许从签名反推）。声明与实际
+    默认值本是同一份知识，这里从 handler 就地派生，免得手抄两份、日后漂移。
+
+    ⚠ 默认值是 `None` 的参数**不声明**：`None` 在声明里既不表示"清空"也不表示
+    "用默认"，写进去只会改变显式 null 的语义（与 mecha 的三分规则一致）。
+    """
+    try:
+        signature = inspect.signature(handler)
+    except (TypeError, ValueError):        # 内建/被彻底包装的 handler：不猜
+        return spec
+    properties = dict(spec.parameters.get("properties") or {})
+    required = {str(name) for name in (spec.parameters.get("required") or ())}
+    changed = False
+    for name, parameter in signature.parameters.items():
+        if name in ("context", "channel") or parameter.default is inspect.Parameter.empty:
+            continue
+        if name in required:                # 必填项不写默认值：两者同时成立是自相矛盾
+            continue
+        if parameter.default is None or name not in properties:
+            continue
+        declaration = properties[name]
+        if not isinstance(declaration, dict) or "default" in declaration:
+            continue
+        properties[name] = {**declaration, "default": parameter.default}
+        changed = True
+    if not changed:
+        return spec
+    parameters = dict(spec.parameters)
+    parameters["properties"] = properties
+    return replace(spec, parameters=parameters)
+
+
 def build_commands(ctx: Context, software) -> list[str]:
     repo, settings = ctx.repo, ctx.settings
     names: list[str] = []
 
     def register(spec, handler) -> None:
-        software.commands.register(spec, _network_errors(_handler_adapter(handler)))
+        spec = _declare_defaults(spec, handler)
+        adapted = _network_errors(_handler_adapter(handler))
+        if spec.name not in NETWORK_COMMANDS:
+            def transactional(**kwargs):
+                try:
+                    # History.transaction 委托给同一个 sink 的事务（GP 的 sink 就是
+                    # repo.conn）⇒ 这里不再另开连接事务：一个事务只有一个主人。
+                    with software.history.transaction():
+                        return adapted(**kwargs)
+                except RevisionConflict as exc:
+                    return CommandResult(ok=False, values={
+                        "conflict": {"identity": exc.identity, "expected_revision": exc.expected,
+                                     "actual_revision": exc.actual}},
+                        error=MechaError(str(exc), kind="revision_conflict",
+                                         hint="read_draft 读取当前修订后再合并修改"))
+            registered = transactional
+        else:
+            registered = adapted
+        software.commands.register(spec, registered)
         names.append(spec.name)
 
     # ------------------------------------------------------------------ 抓取
@@ -108,7 +193,7 @@ def build_commands(ctx: Context, software) -> list[str]:
         if explicit.strip():
             return [part.strip() for part in explicit.replace("，", ",").split(",")
                     if part.strip()]
-        scoring.ensure_profile(repo, settings.signal_weights)   # 选领域前先对账
+        # 选领域只读当前画像；不在这里重算（重算归显式命令，见 recompute_weights）
         snapshot = scoring.profile_snapshot(repo, settings.half_life_days)
         ranked = sorted(((k, v["w"]) for k, v in snapshot["category"].items() if v["w"] > 0),
                         key=lambda kv: -kv[1])
@@ -120,7 +205,8 @@ def build_commands(ctx: Context, software) -> list[str]:
         if not group:
             raise MechaError("画像里没有正权重分类，也没有显式给 regions",
                              kind="empty_regions",
-                             hint="传 regions=quant-ph,physics.atom-ph，或先 record_signal 喂兴趣")
+                             hint="传 regions=quant-ph,physics.atom-ph；或先 record_signal 喂兴趣，"
+                                  "再 recompute_weights 刷新画像（读画像不会自动重算）")
         client = ctx.client()
         try:
             papers, stats = client.fetch_regions(
@@ -129,10 +215,13 @@ def build_commands(ctx: Context, software) -> list[str]:
         finally:
             client.close()
         found_by = f"region:{','.join(group)}@{since.date().isoformat()}"
-        result = repo.upsert_papers(papers, found_by=found_by)
-        repo.log_scan(actor=_actor(), payload={
+        with software.history.transaction():
+            result = repo.upsert_papers(papers, found_by=found_by)
+            repo.log_scan(actor=_actor(), payload={
             "source": "region", "regions": group, "days": stats["days"],
-            "requests": stats["requests"], "hits": len(papers), "new": result["new"]})
+            "requests": stats["requests"], "hits": len(papers), "new": result["new"],
+            "committed_ids": result["new_ids"] + result["updated_ids"],
+            "commit_policy": "fetched_batch_atomic"})
         return _ok(new=result["new"], updated=result["updated"], regions=group,
                    range=f"{since.date()}~{until.date()}", stats=stats)
 
@@ -164,12 +253,15 @@ def build_commands(ctx: Context, software) -> list[str]:
             papers, stats = client.fetch_phrases(phrases, since, until, limit=int(limit))
         finally:
             client.close()
-        result = repo.upsert_papers(
-            papers, found_by=f'query:"{phrases[0]}"@{since.date().isoformat()}')
-        repo.log_scan(actor=_actor(), payload={
+        with software.history.transaction():
+            result = repo.upsert_papers(
+                papers, found_by=f'query:"{phrases[0]}"@{since.date().isoformat()}')
+            repo.log_scan(actor=_actor(), payload={
             "source": "query", "queries": phrases, "requests": stats["requests"],
             "hits": len(papers), "new": result["new"],
-            "range": f"{since.date()}~{until.date()}"})
+            "range": f"{since.date()}~{until.date()}",
+            "committed_ids": result["new_ids"] + result["updated_ids"],
+            "commit_policy": "fetched_batch_atomic"})
         return _ok(new=result["new"], updated=result["updated"], queries=phrases,
                    range=f"{since.date()}~{until.date()}", stats=stats)
 
@@ -198,7 +290,10 @@ def build_commands(ctx: Context, software) -> list[str]:
         if paper is None:
             raise MechaError(f"arXiv 上找不到 {aid}", kind="not_found",
                              hint="检查编号；带版本号也可以")
-        result = repo.upsert_papers([paper], found_by=f"id:{aid}")
+        with software.history.transaction():
+            result = repo.upsert_papers([paper], found_by=f"id:{aid}")
+            repo.record(op="fetch_paper", target=aid, actor=_actor(),
+                        after={"version": paper.get("version"), "new": result["new"]})
         return _ok(arxiv_id=aid, new=result["new"], title=paper["title"],
                        hint="下一步 read_paper 看摘要，再 write_card 建卡")
 
@@ -212,25 +307,48 @@ def build_commands(ctx: Context, software) -> list[str]:
     ), fetch_paper)
 
     # ------------------------------------------------------------------ 读过的凭证
-    def write_card(arxiv_id: str, tldr: str = "", problem: str = "", method: str = "",
-                   results: str = "", novelty: str = "", terms: str = "") -> CommandResult:
+    def write_card(arxiv_id: str, tldr: str | None = None, problem: str | None = None,
+                   method: str | None = None, results: str | None = None,
+                   novelty: str | None = None, terms: str | None = None) -> CommandResult:
+        """**增量写卡**：`None` = 这一段不动；空串 = 清空。
+
+        为什么不是"整卡替换"：实际用法绝大多数是"只改一句 TL;DR / 补一段结果"，
+        要求每次重发五段既啰嗦，又会在模型漏字段时**静默清空**其余段落。
+        """
         aid = base_id(arxiv_id)
-        term_list = [t.strip() for t in (terms or "").replace("，", ",").split(",")
-                     if t.strip()]
-        if not repo.write_card(aid, {"tldr": tldr, "problem": problem, "method": method,
-                                     "results": results, "novelty": novelty,
-                                     "terms": term_list}, model="dsh"):
+        paper = repo.paper(aid)
+        previous = repo.card(paper["id"]) if paper else None
+        changes: dict = {}
+        for key, value in (("tldr", tldr), ("problem", problem), ("method", method),
+                           ("results", results), ("novelty", novelty)):
+            if value is not None:
+                changes[key] = value
+        if terms is not None:
+            changes["terms"] = [t.strip() for t in terms.replace("，", ",").split(",")
+                                if t.strip()]
+        if not changes:
+            raise MechaError("没有要写的内容", kind="bad_params",
+                             hint="至少给 tldr/problem/method/results/novelty/terms 之一；"
+                                  "要清空某一段就显式传空字符串")
+        if not repo.write_card(aid, changes, model="dsh", partial=True):
             raise MechaError(f"库里没有 {aid}", kind="not_found",
                              hint="先 fetch_paper 再写卡")
+        card = repo.card(paper["id"])
+        reference = software.results.reference("gp_card", aid, revision=card["revision"])
         repo.record(op="write_card", target=aid, actor=_actor(),
-                    after={"has_tldr": bool(tldr), "terms": len(term_list)})
-        return _ok(arxiv_id=aid, terms=term_list, has_card=True,
-                   hint="有卡就能进稿：write_linear(title=…, "
-                        "entries=[{'arxiv_id': …, 'why': …}])")
+                    before={"revision": previous["revision"] if previous else 0},
+                    after={"revision": card["revision"], "changed": sorted(changes),
+                           "result_ref": reference}, role="mutation")
+        return CommandResult(ok=True, values=dict(arxiv_id=aid,
+                   terms=list(card["terms"]), has_card=True, revision=card["revision"],
+                   changed=sorted(changes),
+                   hint="只改给出的字段；有卡就能进稿：write_linear(title=…, "
+                        "entries=[{'arxiv_id': …, 'why': …}])"), result_ref=reference)
 
     register(define_command(
         name="write_card", scope=("library",), side_effect=True,
-        description="给一篇论文写卡：五段摘要 + 关键词。卡是「读过摘要」的物证。",
+        description="给一篇论文写卡：五段摘要 + 关键词。**只改给出的字段**，"
+                    "没给的保持原样；要清空某一段就显式传空字符串。卡是「读过摘要」的物证。",
         parameters=_schema({"arxiv_id": _ID,
                             "tldr": {"type": "string", "description": "一句话总括"},
                             "problem": {"type": "string"}, "method": {"type": "string"},
@@ -280,9 +398,11 @@ def build_commands(ctx: Context, software) -> list[str]:
 
     def _state(arxiv_id: str, field: str, value: bool, op: str) -> CommandResult:
         aid = base_id(arxiv_id)
+        previous = repo.paper_view(aid)
         if repo.set_state(aid, field, value) is None:
             raise MechaError(f"库里没有 {aid}", kind="not_found", hint="先 fetch_paper")
-        repo.record(op=op, target=aid, actor=_actor(), after={field: value})
+        repo.record(op=op, target=aid, actor=_actor(), after={field: value},
+                    before={field: previous["reading"][field]}, role="mutation")
         return _ok(arxiv_id=aid, **{field: value})
 
     def star_paper(arxiv_id: str, starred: bool = True) -> CommandResult:
@@ -355,12 +475,15 @@ def build_commands(ctx: Context, software) -> list[str]:
     ), recompute_weights)
 
     def add_anchor(dimension: str, key: str, weight: float = 1.0) -> CommandResult:
+        old = repo.conn.execute("SELECT w,source FROM profile_weights WHERE kind=? AND key=?",
+                                (dimension, key)).fetchone()
         try:
             scoring.set_anchor(repo, dimension=dimension, key=key, weight=float(weight))
         except ValueError as exc:
             raise MechaError(str(exc), kind="bad_dimension",
                              hint="dimension 只能是 category / term / author") from exc
         repo.record(op="add_anchor", actor=_actor(),
+                    before=dict(old) if old else None,
                     after={"dimension": dimension, "key": key, "weight": float(weight)})
         return _ok(dimension=dimension, key=key, weight=float(weight))
 
@@ -377,8 +500,11 @@ def build_commands(ctx: Context, software) -> list[str]:
     ), add_anchor)
 
     def remove_anchor(dimension: str, key: str) -> CommandResult:
+        old = repo.conn.execute("SELECT w,source FROM profile_weights WHERE kind=? AND key=?",
+                                (dimension, key)).fetchone()
         removed = scoring.remove_anchor(repo, dimension=dimension, key=key)
         repo.record(op="remove_anchor", actor=_actor(),
+                    before=dict(old) if old else None,
                     after={"dimension": dimension, "key": key, "removed": removed})
         return _ok(dimension=dimension, key=key, removed=removed)
 
@@ -400,7 +526,7 @@ def build_commands(ctx: Context, software) -> list[str]:
     # 又为什么都要 `mode`：整份替换意味着**改一个字也要把整张图重说一遍**，
     # 而且几十个元素一次生成、中途截断就整份失败。增量只发这一批，断了丢一批。
     def _save_draft(kind: str, title: str, incoming: dict, note: str, draft_id: int,
-                    mode: str, remove: list, op: str) -> CommandResult:
+                    mode: str, remove: list, op: str, expected_revision=None) -> CommandResult:
         title = (title or "").strip()
         if not title:
             raise MechaError("title 不能为空", kind="bad_params",
@@ -419,6 +545,10 @@ def build_commands(ctx: Context, software) -> list[str]:
         ident = int(draft_id or 0)
         # 按 id 就只按 id；不给 id 就只按标题找——**纯数字标题（「1024」）不能被当成 id**
         found = repo.draft(ident) if ident else repo.draft_by_title(title)
+        repo.check_revision(ident or title, found, expected_revision)
+        if mode == "replace" and remove:
+            raise MechaError("replace 与 remove 不能同时使用", kind="bad_params",
+                             hint="replace 提交完整内容，merge 通过 remove 删除指定元素")
         if found is not None and found["kind"] != kind:
             raise MechaError(f"「{found['title']}」是 {found['kind']} 草稿，不能写成 {kind}",
                              kind="bad_params",
@@ -437,18 +567,26 @@ def build_commands(ctx: Context, software) -> list[str]:
                                    recent_days=settings.recent_draft_days,
                                    exclude_draft_id=ident or None)
         ident = repo.save_draft(kind=kind, title=title, note=note or "", payload=clean,
-                                author=_actor(), draft_id=ident or None)
+                                author=_actor(), draft_id=ident or None,
+                                expected_revision=expected_revision)
+        saved = repo.draft(ident)
+        reference = software.results.reference("gp_draft", str(ident), revision=saved["revision"])
         repo.record(op=op, target=str(ident), actor=_actor(),
+                    before={"revision": found["revision"] if found else 0},
                     after={"kind": kind, "title": title, "mode": mode,
                            "count": checks["total"], "elements": checks["elements"],
-                           "removed": len(remove or [])})
-        return _ok(draft_id=ident, kind=kind, title=title, mode=mode, checkup=checks)
+                           "removed": len(remove or []), "revision": saved["revision"],
+                           "result_ref": reference}, role="mutation")
+        return CommandResult(ok=True, values={"draft_id": ident, "kind": kind,
+            "title": title, "mode": mode, "checkup": checks, "revision": saved["revision"],
+            "revision_policy": "checked" if expected_revision is not None else "serialized_legacy"},
+            result_ref=reference)
 
     def write_linear(title: str = "", entries: list | None = None, note: str = "",
                      draft_id: int = 0, mode: str = "merge",
-                     remove: list | None = None) -> CommandResult:
+                     remove: list | None = None, expected_revision: int | None = None) -> CommandResult:
         return _save_draft("linear", title, {"entries": entries or []}, note,
-                           draft_id, mode, list(remove or []), "write_linear")
+                           draft_id, mode, list(remove or []), "write_linear", expected_revision)
 
     register(define_command(
         name="write_linear", scope=("drafts",), side_effect=True,
@@ -464,6 +602,7 @@ def build_commands(ctx: Context, software) -> list[str]:
                                          "description": "指定那一份；省略=按 title 找同名"},
                             "mode": {"type": "string",
                                      "description": "merge（默认，增量）/ replace（整份替换）"},
+                            "expected_revision": {"type": "integer", "description": "读取所得修订，0 表示预期新建；省略时串行兼容旧调用"},
                             "remove": {"type": "array",
                                        "description": "要删掉的 arxiv_id 列表"}},
                            ["title"]),
@@ -475,11 +614,12 @@ def build_commands(ctx: Context, software) -> list[str]:
 
     def write_network(title: str = "", nodes: list | None = None, edges: list | None = None,
                       layout: dict | None = None, note: str = "", draft_id: int = 0,
-                      mode: str = "merge", remove: list | None = None) -> CommandResult:
+                      mode: str = "merge", remove: list | None = None,
+                      expected_revision: int | None = None) -> CommandResult:
         return _save_draft("network", title,
                            {"nodes": nodes or [], "edges": edges or [],
                             "layout": layout or {}},
-                           note, draft_id, mode, list(remove or []), "write_network")
+                           note, draft_id, mode, list(remove or []), "write_network", expected_revision)
 
     register(define_command(
         name="write_network", scope=("drafts",), side_effect=True,
@@ -503,6 +643,7 @@ def build_commands(ctx: Context, software) -> list[str]:
                                          "description": "指定那一份；省略=按 title 找同名"},
                             "mode": {"type": "string",
                                      "description": "merge（默认，增量）/ replace（整份替换）"},
+                            "expected_revision": {"type": "integer", "description": "读取所得修订；省略时串行兼容旧调用"},
                             "remove": {"type": "array",
                                        "description": "要删掉的节点 id 列表"}},
                            ["title"]),
@@ -512,33 +653,46 @@ def build_commands(ctx: Context, software) -> list[str]:
                               ["draft_id", "kind", "title", "mode", "checkup"]),
     ), write_network)
 
-    def rename_draft(draft_id: int, title: str) -> CommandResult:
-        if not repo.rename_draft(int(draft_id), title.strip()):
+    def rename_draft(draft_id: int, title: str, expected_revision: int | None = None) -> CommandResult:
+        previous = repo.draft(int(draft_id))
+        try:
+            renamed = repo.rename_draft(int(draft_id), title.strip(), expected_revision=expected_revision)
+        except RevisionConflict:
+            raise
+        except ValueError as exc:
+            raise MechaError(str(exc), kind="bad_params") from exc
+        if not renamed:
             raise MechaError("改名失败：可能已有同名草稿", kind="bad_params",
                              hint="先 query_drafts 看现有名字")
         repo.record(op="rename_draft", actor=_actor(),
-                    after={"id": int(draft_id), "title": title})
-        return _ok(draft_id=int(draft_id), title=title.strip())
+                    before={"title": previous["title"], "revision": previous["revision"]},
+                    after={"id": int(draft_id), "title": title,
+                           "revision": repo.draft(int(draft_id))["revision"]})
+        return _ok(draft_id=int(draft_id), title=title.strip(), revision=repo.draft(int(draft_id))["revision"])
 
     register(define_command(
         name="rename_draft", scope=("drafts",), side_effect=True,
         description="给草稿改名。",
-        parameters=_schema({"draft_id": {"type": "integer"}, "title": {"type": "string"}},
+        parameters=_schema({"draft_id": {"type": "integer"}, "title": {"type": "string"},
+                            "expected_revision": {"type": "integer", "description": "读取所得修订"}},
                            ["draft_id", "title"]),
         output_schema=_out({"draft_id": {"type": "integer"}, "title": {"type": "string"}},
                               ["draft_id", "title"]),
     ), rename_draft)
 
-    def delete_draft(draft_id: int) -> CommandResult:
-        removed = repo.delete_draft(int(draft_id))
+    def delete_draft(draft_id: int, expected_revision: int | None = None) -> CommandResult:
+        previous = repo.draft(int(draft_id))
+        removed = repo.delete_draft(int(draft_id), expected_revision=expected_revision)
         repo.record(op="delete_draft", actor=_actor(),
+                    before=previous,
                     after={"id": int(draft_id), "removed": removed})
         return _ok(draft_id=int(draft_id), removed=removed)
 
     register(define_command(
         name="delete_draft", scope=("drafts",), side_effect=True,
         description="删除草稿。",
-        parameters=_schema({"draft_id": {"type": "integer"}}, ["draft_id"]),
+        parameters=_schema({"draft_id": {"type": "integer"},
+                            "expected_revision": {"type": "integer", "description": "读取所得修订"}}, ["draft_id"]),
         output_schema=_out({"draft_id": {"type": "integer"},
                                "removed": {"type": "boolean"}},
                               ["draft_id", "removed"]),
@@ -557,10 +711,12 @@ def build_commands(ctx: Context, software) -> list[str]:
                              hint="Semantic Scholar 限速或没这篇；稍后重试或调小 limit") from exc
         finally:
             client.close()
-        stats = (repo.merge_incoming(aid, rows) if incoming
-                 else repo.replace_edges(aid, rows))
-        repo.record(op="sync_cited_by" if incoming else "sync_citations",
-                    target=aid, actor=_actor(), after=stats)
+        with software.history.transaction():
+            stats = (repo.merge_incoming(aid, rows) if incoming
+                     else repo.replace_edges(aid, rows))
+            repo.record(op="sync_cited_by" if incoming else "sync_citations",
+                        target=aid, actor=_actor(), after={**stats, "fetched": len(rows),
+                            "requested_limit": int(limit), "commit_policy": "fetched_batch_atomic"})
         return _ok(**stats)
 
     def sync_citations(arxiv_id: str, limit: int = 40) -> CommandResult:
@@ -592,8 +748,11 @@ def build_commands(ctx: Context, software) -> list[str]:
         if kind not in ("linear", "network"):
             raise MechaError(f"kind 只能是 linear / network，收到 {kind!r}",
                              kind="bad_params")
-        repo.set_setting(f"page.{kind}.default", str(int(draft_id)) if int(draft_id) else "")
+        setting_key = f"page.{kind}.default"
+        previous = repo.setting(setting_key)
+        repo.set_setting(setting_key, str(int(draft_id)) if int(draft_id) else "")
         repo.record(op="set_default_draft", actor=_actor(),
+                    before={"kind": kind, "draft_id": int(previous or 0)},
                     after={"kind": kind, "draft_id": int(draft_id)})
         return _ok(kind=kind, draft_id=int(draft_id))
 
@@ -615,7 +774,7 @@ def build_commands(ctx: Context, software) -> list[str]:
                              hint="可写键见 read_config")
         cast = config_mod.coerce(key, value)
         software.gate.set(channel, key, cast, reason="set_config")
-        config_mod.apply_snapshot(settings, {key: cast})
+        repo.conn.after_commit(lambda: config_mod.apply_snapshot(settings, {key: cast}))
         return _ok(key=key, value=cast, hint="立即生效；read_config 可回读")
 
     register(define_command(

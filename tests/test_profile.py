@@ -3,15 +3,13 @@ from __future__ import annotations
 from paperpilot import db, scoring
 
 
-def test_reading_profile_absorbs_new_signals_once(ctx):
-    """**读画像自动对账**，而且只算一次。
+def test_reading_profile_reports_stale_and_does_not_rebuild(ctx):
+    """**读画像不重算**：只报"旧了"，重算只走显式命令。
 
-    这条钉三件事：
-    1. 记了信号、没手动 `recompute_weights`，**读**的时候画像也得是新的
-       （用户点完反馈去看画像，不能还是旧数）；
-    2. 脏标记用账本 seq，所以连读两次只重建一次（否则页面刷新就等于全量重放）；
-    3. 一篇文章挂多个分类时，它对分类维的**总投放恒等于权重**——不能被分类数放大
-       （实测：4 分类的论文白拿 2.8 倍）。
+    钉三件事：
+    1. 记了信号、没手动 `recompute_profile`，读画像不改权重、不写账；
+    2. 读数里带 `stale` / `new_signals`，调用方能决定要不要先重算；
+    3. 重算后归零；来新信号又变 stale。
     """
     repo = ctx.repo
     paper = repo.upsert_papers([{
@@ -24,9 +22,16 @@ def test_reading_profile_absorbs_new_signals_once(ctx):
     repo.record(actor="human", op="signal:star", target="2610.00010", after={})
     repo.record(actor="human", op="signal:view", target="2610.00010", after={})
 
-    weights = ctx.settings.signal_weights
-    assert scoring.ensure_profile(repo, weights) is not None      # 第一次读：重建
-    assert scoring.ensure_profile(repo, weights) is None          # 第二次读：seq 没涨，跳过
+    before = len(repo.events(limit=10000))
+    view = scoring.profile_view(repo, ctx.settings)
+    assert view["stale"] is True
+    assert view["new_signals"] == 2
+    assert len(repo.events(limit=10000)) == before          # 读不写账
+    assert scoring.profile_snapshot(repo, ctx.settings.half_life_days)["category"] == {}
+
+    scoring.recompute_profile(repo, ctx.settings.signal_weights)
+    view = scoring.profile_view(repo, ctx.settings)
+    assert view["stale"] is False and view["new_signals"] == 0
 
     snapshot = scoring.profile_snapshot(repo, ctx.settings.half_life_days)
     assert snapshot["category"]["quant-ph"]["w"] > 0
@@ -39,7 +44,7 @@ def test_reading_profile_absorbs_new_signals_once(ctx):
     assert snapshot["category"]["quant-ph"]["w_raw"] > snapshot["category"]["physics.atom-ph"]["w_raw"]
 
     repo.record(actor="human", op="signal:download", target="2610.00010", after={})
-    assert scoring.ensure_profile(repo, weights) is not None      # 新信号 ⇒ 再算一次
+    assert scoring.profile_view(repo, ctx.settings)["stale"] is True
 
 
 def test_decay_is_read_side(ctx):

@@ -45,6 +45,7 @@
       <td>{{ "线性" if draft.kind == "linear" else "网络" }}</td>
       <td>
         <form method="post" action="/drafts/{{ draft.id }}/rename" class="inline">
+          <input type="hidden" name="expected_revision" value="{{ draft.revision }}">
           <input name="title" value="{{ draft.title }}">
           <button class="ghost small">改名</button>
         </form>
@@ -53,6 +54,7 @@
       <td class="muted">{{ draft.updated_at | fmt }}</td>
       <td>
         <form method="post" action="/drafts/{{ draft.id }}/delete" class="inline">
+          <input type="hidden" name="expected_revision" value="{{ draft.revision }}">
           <button class="ghost small danger">删除</button>
         </form>
       </td>

@@ -24,7 +24,7 @@ import sys
 from pathlib import Path
 
 from mecha.authority import Mode
-from mecha.site import DSHSpec, MonitorSpec, ReadySpec, Service, Site
+from mecha.host.site import DSHSpec, MonitorSpec, ReadySpec, Service, Site
 
 _SITE_ROOT = Path(__file__).resolve().parent
 _DATA_DIR = _SITE_ROOT / "data"

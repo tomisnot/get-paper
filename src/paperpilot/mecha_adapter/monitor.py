@@ -10,24 +10,17 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from mecha.cockpit import MonitorEndpoint, monitor_summary_payload
-from mecha.history import fold
 from mecha.monitor import Claim
 
 from . import config as config_mod
 
 
-def summarize(events) -> Mapping:
-    """把事件史概括成人话读数。计数是自由描述，配置值必须下 Claim。"""
-    snap = fold(events)
-    commands = [e for e in events if e.op.startswith("command.")]
-    failed = sum(1 for e in commands
-                 if isinstance(e.after, Mapping) and not e.after.get("ok", True))
-    summary: dict = {
-        "writes": len(commands),
-        "failed_writes": failed,
-        "last_command": commands[-1].op[len("command."):] if commands else "",
-        "config_keys_set": sorted(snap),
-    }
+def summarize_current(log, snapshot: Mapping, through_seq: int) -> Mapping:
+    return _with_config(snapshot, log.command_summary(through_seq))
+
+
+def _with_config(snap: Mapping, summary: dict) -> Mapping:
+    summary["config_keys_set"] = sorted(snap)
     for key in ("half_life_days", "default_regions_n", "max_requests"):
         if key in snap:
             summary[key] = Claim(snap[key], target=key)

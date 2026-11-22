@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import random
 
+from mecha.authority import register_authority_read
 from mecha.errors import MechaError
 from mecha.projection import project
 from mecha.tools import ToolRegistry, define_tool
@@ -17,6 +18,7 @@ from .. import scoring
 from ..context import Context
 from . import config as config_mod
 from .args import with_defaults
+from .commands import input_basis
 from .limits import KEEP, cap, with_cap
 from .params import describe
 
@@ -65,10 +67,16 @@ def build_tools(ctx: Context, software, *, policy=None, side: str = "ai") -> Too
     registry = ToolRegistry()
 
     def read_tool(*, name: str, description: str, parameters: dict, required: list[str],
-                  execute) -> None:
+                  inputs: list[str] | None = None, execute) -> None:
+        """注册一个只读工具。
+
+        `required` 是**回执**必填键；`inputs` 是**入参**必填项，要单独给药
+        （mecha 的线上 `required` 取自工具声明，不从包装器签名反推）。
+        """
         registry.register(define_tool(name=name, description=description,
                                       parameters=describe(parameters, owner=name),
                                       output_schema={"type": "object", "required": required},
+                                      required=list(inputs or ()),
                                       # 省略的可选参数会以 None 到达（MCP 签名是合成的）；
                                       # 长列表过体积闸，截断时说清截了多少、去哪看全量。
                                       execute=with_cap(with_defaults(execute),
@@ -97,8 +105,10 @@ def build_tools(ctx: Context, software, *, policy=None, side: str = "ai") -> Too
 
     read_tool(
         name="query_papers", description="按发布日期倒序列出库内论文（分页：每页最多 20，续读用 next_offset）。",
-        parameters={"limit": {"type": "integer", "description": "每页条数（默认 20，上限 20）"},
-                    "offset": {"type": "integer", "description": "从第几条开始（续读用上次的 next_offset）"}},
+        parameters={"limit": {"type": "integer", "description": "每页条数（默认 20，上限 20）",
+                               "default": 20},
+                    "offset": {"type": "integer", "description": "从第几条开始（续读用上次的 next_offset）",
+                               "default": 0}},
         required=["papers", "total"], execute=_query)
 
     def _search(query: str = "", limit: int = 30) -> dict:
@@ -107,7 +117,8 @@ def build_tools(ctx: Context, software, *, policy=None, side: str = "ai") -> Too
 
     read_tool(
         name="search_papers", description="库内检索（标题 / 摘要 / 编号）。",
-        parameters={"query": {"type": "string"}, "limit": {"type": "integer"}},
+        parameters={"query": {"type": "string", "default": ""},
+                    "limit": {"type": "integer", "default": 30}},
         required=["papers", "count"], execute=_search)
 
     def _read_paper(arxiv_id: str) -> dict:
@@ -118,17 +129,17 @@ def build_tools(ctx: Context, software, *, policy=None, side: str = "ai") -> Too
     read_tool(
         name="read_paper", description="一篇论文的全部状态：元数据、卡、人的状态、笔记、进过哪些草稿。",
         parameters={"arxiv_id": {"type": "string"}}, required=["paper"],
-        execute=_read_paper)
+        inputs=["arxiv_id"], execute=_read_paper)
 
     read_tool(
         name="read_profile", description="读兴趣画像：三维 top、衰减后读数、熵、锚点、信号计数。",
-        parameters={"top": {"type": "integer"}}, required=["profile"],
+        parameters={"top": {"type": "integer", "default": 12}}, required=["profile"],
         execute=lambda top=12: {"profile": scoring.profile_view(repo, settings,
                                                                 top=int(top))})
 
     read_tool(
         name="query_drafts", description="列出草稿（可按 kind 过滤），带每页当前的默认草稿。",
-        parameters={"kind": {"type": "string"}}, required=["drafts", "count"],
+        parameters={"kind": {"type": "string", "default": ""}}, required=["drafts", "count"],
         execute=lambda kind="": {
             "count": len(repo.drafts(kind=kind)),
             "drafts": [draft_lib.describe(d) for d in repo.drafts(kind=kind)],
@@ -151,13 +162,14 @@ def build_tools(ctx: Context, software, *, policy=None, side: str = "ai") -> Too
             brief["starred"] = bool(stars.get(aid))
             entries.append(brief)
         return {"draft": {"id": draft["id"], "kind": draft["kind"], "title": draft["title"],
+                          "revision": draft["revision"], "payload": draft["payload"],
                           "note": draft["note"], "created_at": draft["created_at"],
                           "updated_at": draft["updated_at"]},
                 "entries": entries}
 
     read_tool(
         name="read_draft", description="读一份草稿（省略 ident 取最近修改的），带论文卡与收藏态。",
-        parameters={"ident": {"type": "string"}}, required=["draft", "entries"],
+        parameters={"ident": {"type": "string", "default": ""}}, required=["draft", "entries"],
         execute=_read_draft)
 
     #: 窗口内最多评多少篇。**与 limit 无关**：候选面由时间窗决定，不由"要几条"决定。
@@ -167,7 +179,7 @@ def build_tools(ctx: Context, software, *, policy=None, side: str = "ai") -> Too
 
     def _score(arxiv_ids: str = "", days: int = 7, limit: int = 50,
                windows: str = "", offset: int = 0) -> dict:
-        scoring.ensure_profile(repo, settings.signal_weights)   # 打分前先对账
+        freshness = scoring.profile_freshness(repo, settings.signal_weights)
         if arxiv_ids.strip():
             ids = [part.strip() for part in arxiv_ids.replace("，", ",").split(",")
                    if part.strip()]
@@ -181,6 +193,8 @@ def build_tools(ctx: Context, software, *, policy=None, side: str = "ai") -> Too
         start = max(0, int(offset))
         page = ranked[start:start + int(limit)]
         return {"count": len(page), "pool": len(papers), "offset": start,
+                "profile_stale": freshness["stale"],
+                "new_signals": freshness["new_signals"],
                 "results": [{"arxiv_id": item["paper"]["arxiv_id"],
                              "title": item["paper"]["title"],
                              "published": (item["paper"].get("published_at") or "")[:10],
@@ -190,12 +204,17 @@ def build_tools(ctx: Context, software, *, policy=None, side: str = "ai") -> Too
         name="score_papers",
         description="按画像给一个时间窗内的**全部**论文打分并排序（0~1 + 为什么）；"
                     "候选面由 windows/days 决定，不由 limit 决定。分页用 offset。",
-        parameters={"arxiv_ids": {"type": "string", "description": "逗号分隔（给了就只评这些）"},
-                    "days": {"type": "integer", "description": "回溯天数（windows 省略时生效）"},
+        parameters={"arxiv_ids": {"type": "string", "description": "逗号分隔（给了就只评这些）",
+                                   "default": ""},
+                    "days": {"type": "integer", "description": "回溯天数（windows 省略时生效）",
+                             "default": 7},
                     "windows": {"type": "string",
-                                "description": "日期段 from~to，如 2026-01-01~2026-01-31"},
-                    "limit": {"type": "integer", "description": "本页多少条（默认 50，上限 20）"},
-                    "offset": {"type": "integer", "description": "从第几条开始（续读用）"}},
+                                "description": "日期段 from~to，如 2026-01-01~2026-01-31",
+                                "default": ""},
+                    "limit": {"type": "integer", "description": "本页多少条（默认 50，上限 20）",
+                              "default": 50},
+                    "offset": {"type": "integer", "description": "从第几条开始（续读用）",
+                               "default": 0}},
         required=["count", "results"], execute=_score)
 
     def _sample(n: int = 10, days: int = 365, mode: str = "random",
@@ -207,7 +226,7 @@ def build_tools(ctx: Context, software, *, policy=None, side: str = "ai") -> Too
         if exclude_recent_drafts:
             seen = repo.recent_draft_ids(days=settings.recent_draft_days)
             papers = [p for p in papers if p["arxiv_id"] not in seen]
-        scoring.ensure_profile(repo, settings.signal_weights)   # 采样前先对账
+        freshness = scoring.profile_freshness(repo, settings.signal_weights)
         snapshot = scoring.profile_snapshot(repo, settings.half_life_days)
         top = set(sorted(((k, v["w"]) for k, v in snapshot["category"].items() if v["w"] > 0),
                          key=lambda kv: -kv[1])[:max(3, settings.default_regions_n)])
@@ -222,13 +241,17 @@ def build_tools(ctx: Context, software, *, policy=None, side: str = "ai") -> Too
         else:
             picked = random.sample(papers, min(int(n), len(papers)))
         return {"mode": mode, "count": len(picked), "pool": len(papers),
+                "profile_stale": freshness["stale"],
+                "new_signals": freshness["new_signals"],
                 "papers": [_brief(p) for p in picked]}
 
     read_tool(
         name="sample",
         description="抽样（不是排序）：random / recent / focused（画像分类内）/ far（画像分类外）。",
-        parameters={"n": {"type": "integer"}, "days": {"type": "integer"},
-                    "mode": {"type": "string"}, "exclude_recent_drafts": {"type": "boolean"}},
+        parameters={"n": {"type": "integer", "default": 10},
+                    "days": {"type": "integer", "default": 365},
+                    "mode": {"type": "string", "default": "random"},
+                    "exclude_recent_drafts": {"type": "boolean", "default": True}},
         required=["count", "papers"], execute=_sample)
 
     read_tool(
@@ -240,19 +263,21 @@ def build_tools(ctx: Context, software, *, policy=None, side: str = "ai") -> Too
     read_tool(
         name="read_references", description="这一篇引了谁（按被引数降序，标出哪些在库里）。",
         parameters={"arxiv_id": {"type": "string"}}, required=["references", "count"],
+        inputs=["arxiv_id"],
         execute=lambda arxiv_id: {"count": len(repo.edges_from(arxiv_id)),
                                   "references": repo.edges_from(arxiv_id)})
 
     read_tool(
         name="read_citations", description="谁引用了这一篇（按被引数降序）。",
         parameters={"arxiv_id": {"type": "string"}}, required=["citations", "count"],
+        inputs=["arxiv_id"],
         execute=lambda arxiv_id: {"count": len(repo.edges_to(arxiv_id)),
                                   "citations": repo.edges_to(arxiv_id)})
 
     read_tool(
         name="related_papers", description="共引相似：引用集交集最大的库内论文。",
-        parameters={"arxiv_id": {"type": "string"}, "limit": {"type": "integer"}},
-        required=["related", "count"],
+        parameters={"arxiv_id": {"type": "string"}, "limit": {"type": "integer", "default": 10}},
+        required=["related", "count"], inputs=["arxiv_id"],
         execute=lambda arxiv_id, limit=10: {
             "count": len(repo.related(arxiv_id, limit=int(limit))),
             "related": repo.related(arxiv_id, limit=int(limit))})
@@ -260,7 +285,8 @@ def build_tools(ctx: Context, software, *, policy=None, side: str = "ai") -> Too
     read_tool(
         name="upstream_clusters",
         description="关键上游簇：库里多篇反复引的同一文献——领域思想源头。",
-        parameters={"min_count": {"type": "integer"}, "limit": {"type": "integer"}},
+        parameters={"min_count": {"type": "integer", "default": 2},
+                    "limit": {"type": "integer", "default": 20}},
         required=["clusters", "count"],
         execute=lambda min_count=2, limit=20: {
             "count": len(repo.upstream_clusters(min_count=int(min_count), limit=int(limit))),
@@ -268,8 +294,9 @@ def build_tools(ctx: Context, software, *, policy=None, side: str = "ai") -> Too
 
     read_tool(
         name="read_activity", description="读事件流（仪表盘同源，可按 op 前缀与操作者过滤）。",
-        parameters={"limit": {"type": "integer"}, "op": {"type": "string"},
-                    "actor": {"type": "string"}},
+        parameters={"limit": {"type": "integer", "default": 50},
+                    "op": {"type": "string", "default": ""},
+                    "actor": {"type": "string", "default": ""}},
         required=["events", "count"],
         execute=lambda limit=50, op="", actor="": {
             "count": len(repo.events(limit=int(limit), op_prefix=op, actor=actor)),
@@ -288,6 +315,13 @@ def build_tools(ctx: Context, software, *, policy=None, side: str = "ai") -> Too
         name="read_status", description="库规模、卡数、收藏数、草稿数、事件数、扫过天数、引文边。",
         parameters={}, required=["papers", "cards", "drafts"],
         execute=lambda: _status(repo))
+
+    # ------------------------------------------------------------------ 写权自省
+    # 只读：被拒之后能自查"此刻谁能写"，不必猜或重试。
+    # 与控制端点各自注册一份（控制面给人，这里给 AI），不冲突、也不扩权。
+    register_authority_read(
+        registry, software.authority,
+        how_to_open="在 Web 工作台 /settings 的「写权」卡切换；AI 拿不到那个地址。")
 
     # ------------------------------------------------------------------ 写（投影）
     if policy is not None:
@@ -309,7 +343,8 @@ def _bridge(software, name: str):
 
         result = software.commands.invoke(
             name, kwargs, context=ExecutionContext(), gate=software.gate,
-            channel=software.channels["ai"], approval=software.approval)
+            channel=software.channels["ai"], approval=software.approval,
+            input_ref=input_basis(name, kwargs))
         if result.get("is_error"):
             error = result.get("error") or {}
             info = error.get("info") or {}

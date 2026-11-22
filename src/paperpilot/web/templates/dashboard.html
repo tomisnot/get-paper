@@ -3,7 +3,7 @@
 {% block content %}
 <div class="pagehead">
   <h1>仪表盘</h1>
-  <div class="sub">只读。事件流是唯一日志，库规模与扫描记录都从这里推。</div>
+  <div class="sub">只读。先看「最近操作」（一笔命令一笔操作），再看原始事件流与扫描账。</div>
 </div>
 
 <div class="stats">
@@ -16,6 +16,32 @@
 </div>
 
 <section class="card">
+  <h2>最近操作</h2>
+  <div class="sub">每条命令一笔操作；点「打开」看它提交了哪些事实、产出哪个对象。</div>
+  {% if operations_error %}
+    <p class="muted">操作查询不可用：{{ operations_error }}</p>
+  {% elif operations %}
+  <table>
+    <tr><th class="num">#</th><th>时间</th><th>谁</th><th>动作</th><th>对象</th><th>结果</th><th></th></tr>
+    {% for row in operations %}
+    <tr>
+      <td class="num">{{ row.seq }}</td>
+      <td class="muted">{{ row.ts | fmt }}</td>
+      <td>{{ row.actor }}</td>
+      <td>{{ row.action }}</td>
+      <td>{% if row.href %}<a href="{{ row.href }}">{{ row.target_label }}</a>{% else %}{{ row.target_label }}{% endif %}</td>
+      <td class="muted">{% if row.ok is true %}✓{% elif row.ok is false %}✗{% else %}—{% endif %}</td>
+      <td><a class="btn ghost small" href="/operations/{{ row.operation_id }}">打开</a></td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% if has_more %}<p class="muted small">还有更早的操作；可在监控端点按 before_seq 继续翻页。</p>{% endif %}
+  {% else %}
+    <p class="muted">还没有操作。去对话框里说一句，或先在详情页收藏一篇。</p>
+  {% endif %}
+</section>
+
+<section class="card">
   <h2>信号漏斗</h2>
   {% if signals %}
   <table>
@@ -25,7 +51,7 @@
 </section>
 
 <section class="card">
-  <h2>事件流</h2>
+  <h2>事件流（原始账本）</h2>
   <form method="get" action="/dashboard" class="filters">
     <input name="op" placeholder="op 前缀，如 scan / signal:" value="{{ op }}">
     <input name="actor" placeholder="ai / human / system" value="{{ actor }}">
@@ -39,9 +65,9 @@
       <td class="num">{{ event.seq }}</td>
       <td class="muted">{{ event.ts | fmt }}</td>
       <td>{{ event.actor }}</td>
-      <td>{{ event.op }}</td>
+      <td>{% if event.operation_id %}<a href="/operations/{{ event.operation_id }}">{{ event.op }}</a>{% else %}{{ event.op }}{% endif %}</td>
       <td>{{ event.target }}</td>
-      <td class="muted small">{{ event.payload }}</td>
+      <td class="muted small">{{ event.after | short }}</td>
     </tr>
     {% endfor %}
   </table>

@@ -63,19 +63,12 @@ def coerce(key: str, value: object) -> object:
 
 
 def seed(gate, settings: Settings) -> None:
-    """把 settings 里的当前值种进 Gate（seed 不过写权门，actor=bootstrap）。
-
-    ⚠ **只在值真的变了才写**：`Gate.seed` 每调一次追加一条事件，而软件每次启动都要
-    seed 一遍 ⇒ 不改这一条，事件流会被「9 个配置键 × 每次重启」淹没，AI 调
-    `read_activity` 看到的全是 `set page_size 50`，真正的事件反而被埋在下面。
-    与当前快照相同的键直接跳过（幂等）。
-    """
+    """用 settings 填充 Gate 快照尚未包含的配置键。"""
     snapshot = gate.snapshot
     for key in CONFIG_KEYS:
-        value = coerce(key, getattr(settings, key))
-        if snapshot.get(key) == value:
-            continue
-        gate.seed(key, value, actor="bootstrap", reason="seed from settings")
+        if key not in snapshot:
+            value = coerce(key, getattr(settings, key))
+            gate.seed(key, value, actor="bootstrap", reason="seed from settings")
 
 
 def apply_snapshot(settings: Settings, snapshot: dict) -> Settings:

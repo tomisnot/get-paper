@@ -294,6 +294,27 @@ def rank(repo: Repo, papers: list[dict], half_life_days: float) -> list[dict]:
     return out
 
 
+def _profile_basis(repo: Repo, signal_weights: dict[str, float]) -> str:
+    import hashlib
+    rows = repo.conn.execute(
+        "SELECT p.arxiv_id,p.title,p.authors,p.categories,p.primary_category,"
+        "COALESCE(c.revision,0) AS card_revision FROM papers p "
+        "LEFT JOIN cards c ON c.paper_id=p.id WHERE p.arxiv_id IN "
+        "(SELECT target FROM events WHERE op LIKE 'signal:%') ORDER BY p.arxiv_id").fetchall()
+    return hashlib.sha256(db.dumps({"weights": signal_weights,
+                                   "features": [dict(row) for row in rows]}).encode()).hexdigest()
+
+
+def _profile_transaction(fn):
+    from functools import wraps
+    @wraps(fn)
+    def wrapped(repo, *args, **kwargs):
+        with repo.conn.transaction():
+            return fn(repo, *args, **kwargs)
+    return wrapped
+
+
+@_profile_transaction
 def recompute_profile(repo: Repo, signal_weights: dict[str, float]) -> dict:
     """从事件流全量重建权重。锚点（source='anchor'）不动。"""
     weights: dict[tuple[str, str], float] = defaultdict(float)
@@ -339,25 +360,40 @@ def recompute_profile(repo: Repo, signal_weights: dict[str, float]) -> dict:
         repo.conn.execute(
             "INSERT INTO profile_weights (kind, key, w, source, hits, updated_at)"
             " VALUES (?,?,?,?,?,?) ON CONFLICT(kind, key) DO UPDATE SET"
-            " w=excluded.w, hits=excluded.hits, updated_at=excluded.updated_at",
+            " w=excluded.w, hits=excluded.hits, updated_at=excluded.updated_at"
+            " WHERE profile_weights.source != 'anchor'",
             (dim, key, value, "behavior", hits[(dim, key)], last_ts.get((dim, key), now)))
     repo.conn.commit()
-    # 记下"这本账已经重放到第几条"：读侧据此判断要不要再算（见 ensure_profile）
+    # 记下"这本账已经重放到第几条"：读侧据此判断新旧（见 profile_freshness）
     repo.set_setting("profile.built_seq", str(signals[-1]["seq"] if signals else 0))
+    basis = _profile_basis(repo, signal_weights)
+    repo.set_setting("profile.input_basis", basis)
+    repo.record(op="profile.rebuilt", actor="software:profile", role="derived",
+                after={"built_seq": signals[-1]["seq"] if signals else 0,
+                       "first_signal_seq": signals[0]["seq"] if signals else 0,
+                       "signal_count": len(signals), "signal_weights": dict(signal_weights),
+                       "input_basis": basis, "keys": len(weights)})
     return {"signals": len(signals), "keys": len(weights),
             "missing_papers": sorted(set(missing))}
 
 
-def ensure_profile(repo: Repo, signal_weights: dict[str, float]) -> dict | None:
-    """**读画像前对账**：账本里有新信号就先重建一次，返回统计；没有就返回 None。
+def profile_freshness(repo: Repo, signal_weights: dict[str, float]) -> dict:
+    """画像缓存是否落后于账本——**只读，不重算**。
 
-    为什么不是"每次读都重建"：全量重放是 O(信号数)，而读画像（翻页、评分、采样）
-    的频率远高于写信号。这里拿账本最后一条信号的 seq 当脏标记——seq 没涨就直接返回，
-    所以同一批反馈无论被读多少次，只会重建一次。
+    读面（画像池、排序、采样）用这份读数告诉调用方"现在这些数是不是最新"：
+    `new_signals` 是上次重建之后新增的信号条数，`basis_matches` 是特征/权重口径是否
+    变过（换权重、重写被信号命中的卡都会让它变）。要新数就显式调 `recompute_weights`。
     """
-    if repo.last_signal_seq() <= int(repo.setting("profile.built_seq", "0") or 0):
-        return None
-    return recompute_profile(repo, signal_weights)
+    built = int(repo.setting("profile.built_seq", "0") or 0)
+    latest = repo.last_signal_seq()
+    new_signals = int(repo.conn.execute(
+        "SELECT COUNT(*) AS c FROM events WHERE op LIKE 'signal:%' AND seq > ?",
+        (built,)).fetchone()["c"])
+    basis_matches = repo.setting("profile.input_basis", "") == _profile_basis(
+        repo, signal_weights)
+    stale = new_signals > 0 or (built > 0 and not basis_matches)
+    return {"built_seq": built, "latest_signal_seq": latest,
+            "new_signals": new_signals, "basis_matches": basis_matches, "stale": stale}
 
 
 def set_anchor(repo: Repo, *, dimension: str, key: str, weight: float) -> None:
@@ -385,10 +421,10 @@ def profile_view(repo: Repo, settings, *, top: int = 12) -> dict:
     `pct` 是**该维内相对最大值**的百分比（不是占全部权重的比例）——条形图要看的是
     "这一维里谁比谁强多少"，跨维比长度没有意义（作者维的总量天然比分类维大得多）。
     """
-    ensure_profile(repo, settings.signal_weights)
     snap = profile_snapshot(repo, settings.half_life_days)
     view: dict = {"dimensions": {}, "entropy": {}, "anchors": [],
-                  "keys_total": {}, "half_life_days": settings.half_life_days}
+                  "keys_total": {}, "half_life_days": settings.half_life_days,
+                  **profile_freshness(repo, settings.signal_weights)}
     for dim, entries in snap.items():
         positive = [(k, v) for k, v in entries.items() if v["w"] > 0]
         positive.sort(key=lambda kv: -kv[1]["w"])

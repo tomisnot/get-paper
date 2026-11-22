@@ -7,6 +7,11 @@
     条形长度是<b>该维内</b>的相对强弱（跨维比长度没意义：作者维的总量天然比分类维大）。</div>
 </div>
 
+{% if view.stale %}
+<div class="msg">画像有 <b>{{ view.new_signals }}</b> 条新反馈还没算进去（也可能换过权重、或重写过被信号命中的卡）。
+说一句「重算画像」，或调 <code>recompute_weights</code>，这里就会变成最新。</div>
+{% endif %}
+
 <div class="pool-cards">
   <div class="stat"><b>{{ view.keys_sum }}</b><span>池中键总数</span></div>
   <div class="stat"><b>{{ view.keys_total.category }} / {{ view.keys_total.term }} / {{ view.keys_total.author }}</b><span>分类 / 词面 / 作者</span></div>

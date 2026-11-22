@@ -64,3 +64,47 @@ def test_settings_config_writes_through_gate(ctx, client, stack):
                                           "max_pages_per_day": "3", "max_requests": "60",
                                           "recent_draft_days": "5"})
     assert stack.gate.snapshot["half_life_days"] == 20.0
+
+def test_operation_pages_render(client, stack, paper):
+    """操作中心：仪表盘列出最近操作，叶子页摊开这笔操作的事实。"""
+    aid = paper("2610.08001")
+    receipt = stack.invoke_human("star_paper", arxiv_id=aid)
+    assert not receipt["is_error"], receipt
+    operation_id = receipt["operation_id"]
+    dashboard = client.get("/dashboard")
+    assert dashboard.status_code == 200
+    assert f"/operations/{operation_id}" in dashboard.text
+    detail = client.get(f"/operations/{operation_id}")
+    assert detail.status_code == 200
+    assert "command.star_paper" in detail.text
+
+    written = stack.invoke("write_linear", {
+        "title": "操作页", "entries": [{"arxiv_id": aid, "why": "因为"}]}, side="ai")
+    assert not written["is_error"], written
+    page = client.get(f"/operations/{written['operation_id']}")
+    assert page.status_code == 200
+    assert "结果引用" in page.text and "gp_draft" in page.text
+    assert client.get("/operations/not-a-real-operation").status_code == 200
+
+def test_draft_rename_uses_expected_revision(client, ctx):
+    """人面的改名/删除带读取时的修订；旧依据被拒，不覆盖别人已提交的改动。"""
+    from urllib.parse import unquote
+
+    draft_id = make_linear(ctx, ["2610.07010"], title="修订稿")
+    draft = ctx.repo.draft(draft_id)
+    assert draft["revision"] == 1
+    page = client.get("/settings").text
+    assert 'name="expected_revision"' in page
+
+    ok = client.post(f"/drafts/{draft_id}/rename",
+                     data={"title": "改名成功", "expected_revision": draft["revision"]},
+                     follow_redirects=False)
+    assert ok.status_code == 303
+    assert ctx.repo.draft(draft_id)["title"] == "改名成功"
+
+    stale = client.post(f"/drafts/{draft_id}/rename",
+                        data={"title": "旧依据", "expected_revision": draft["revision"]},
+                        follow_redirects=False)
+    assert stale.status_code == 303
+    assert "已被改动" in unquote(stale.headers["location"])
+    assert ctx.repo.draft(draft_id)["title"] == "改名成功"

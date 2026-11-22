@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import math
+import sqlite3
+from functools import wraps
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
@@ -18,6 +20,20 @@ from .ledger import EventLog
 
 PAPER_FIELDS = ("arxiv_id", "version", "title", "abstract", "authors", "categories",
                 "primary_category", "published_at", "updated_at", "pdf_url", "abs_url")
+
+
+class RevisionConflict(ValueError):
+    def __init__(self, identity, expected, actual):
+        self.identity, self.expected, self.actual = identity, expected, actual
+        super().__init__(f"对象 {identity} 的修订冲突，期望 {expected}，当前 {actual}")
+
+
+def transactional(fn):
+    @wraps(fn)
+    def wrapped(self, *args, **kwargs):
+        with self.conn.transaction():
+            return fn(self, *args, **kwargs)
+    return wrapped
 
 
 def _op_id() -> str:
@@ -39,6 +55,38 @@ class Repo:
         self.events_log = EventLog(conn)
 
     # ------------------------------------------------------------------ 论文
+    def save_revision(self, kind: str, identity: str, value: dict) -> None:
+        self.conn.execute("INSERT OR IGNORE INTO object_revisions "
+                          "(kind,identity,revision,content,operation_id,created_at) VALUES (?,?,?,?,?,?)",
+                          (kind, str(identity), value["revision"], db.dumps(value), _op_id(), db.now_iso()))
+
+    def object_revision(self, kind: str, identity: str, revision: int) -> dict | None:
+        row = self.conn.execute("SELECT content,operation_id FROM object_revisions "
+                                "WHERE kind=? AND identity=? AND revision=?",
+                                (kind, str(identity), int(revision))).fetchone()
+        return {"value": db.loads(row["content"], {}), "operation_id": row["operation_id"]} if row else None
+
+    def object_revision_meta(self, kind: str, identity: str, revision: int) -> dict | None:
+        """固定修订的**轻量**元数据：只读来源操作/时间/大小，不解码正文。
+
+        describe 用它；read 才走 `object_revision`（见 mecha "describe 必须廉价"）。
+        """
+        row = self.conn.execute(
+            "SELECT operation_id, created_at, LENGTH(content) AS size FROM object_revisions"
+            " WHERE kind=? AND identity=? AND revision=?",
+            (kind, str(identity), int(revision))).fetchone()
+        if row is None:
+            return None
+        return {"operation_id": row["operation_id"], "created_at": row["created_at"],
+                "bytes": int(row["size"] or 0)}
+
+    @staticmethod
+    def check_revision(identity, found, expected_revision):
+        actual = found["revision"] if found else 0
+        if expected_revision is not None and int(expected_revision) != actual:
+            raise RevisionConflict(identity, int(expected_revision), actual)
+
+    @transactional
     def upsert_papers(self, papers: Sequence[dict], *, found_by: str = "") -> dict:
         """写入一篇或多篇。已存在的只更新元数据，**首次发现方式不被覆盖**。"""
         now = db.now_iso()
@@ -183,24 +231,56 @@ class Repo:
         return {"tldr": row["tldr"], "problem": row["problem"], "method": row["method"],
                 "results": row["results"], "novelty": row["novelty"],
                 "terms": db.loads(row["terms"], []), "model": row["model"],
-                "written_at": row["written_at"]}
+                "written_at": row["written_at"], "revision": row["revision"]}
 
-    def write_card(self, arxiv_id: str, card: dict, *, model: str = "") -> bool:
+    _CARD_TEXT_FIELDS = ("tldr", "problem", "method", "results", "novelty")
+
+    @transactional
+    def write_card(self, arxiv_id: str, card: dict, *, model: str = "",
+                   partial: bool = False) -> bool:
+        """写卡。`partial=True` 时只覆盖 `card` 里**出现**的键，其余沿用旧值。
+
+        `partial` 与"整卡替换"是两种调用语义：前者用于"只改一句"，后者用于
+        "按这份完整内容重写"。旧调用（不传 partial）行为一字不变。
+        """
         paper = self.paper(arxiv_id)
         if paper is None:
             return False
+        previous = self.card(paper["id"])
+        if previous:
+            self.save_revision("card", paper["arxiv_id"], previous)
+        if partial and previous:
+            merged = {key: (card[key] if key in card else previous[key])
+                      for key in self._CARD_TEXT_FIELDS}
+            merged["terms"] = (list(card["terms"]) if "terms" in card
+                               else list(previous["terms"]))
+        else:
+            merged = {key: card.get(key, "") for key in self._CARD_TEXT_FIELDS}
+            merged["terms"] = list(card.get("terms") or [])
         self.conn.execute(
             "INSERT INTO cards (paper_id, tldr, problem, method, results, novelty, terms,"
             " model, written_at) VALUES (?,?,?,?,?,?,?,?,?)"
             " ON CONFLICT(paper_id) DO UPDATE SET tldr=excluded.tldr,"
             " problem=excluded.problem, method=excluded.method, results=excluded.results,"
             " novelty=excluded.novelty, terms=excluded.terms, model=excluded.model,"
-            " written_at=excluded.written_at",
-            (paper["id"], card.get("tldr", ""), card.get("problem", ""),
-             card.get("method", ""), card.get("results", ""), card.get("novelty", ""),
-             db.dumps(list(card.get("terms") or [])), model, db.now_iso()))
+            " written_at=excluded.written_at, revision=cards.revision+1",
+            (paper["id"], merged["tldr"], merged["problem"], merged["method"],
+             merged["results"], merged["novelty"], db.dumps(merged["terms"]),
+             model, db.now_iso()))
+        self.save_revision("card", paper["arxiv_id"], self.card(paper["id"]))
         self.conn.commit()
         return True
+
+    def card_meta(self, arxiv_id: str) -> dict | None:
+        """卡的轻量元数据：只读修订/时间/模型，不解码 terms。"""
+        row = self.conn.execute(
+            "SELECT c.revision, c.written_at, c.model FROM cards c"
+            " JOIN papers p ON p.id = c.paper_id WHERE p.arxiv_id=?",
+            (base_id(arxiv_id),)).fetchone()
+        if row is None:
+            return None
+        return {"revision": row["revision"], "written_at": row["written_at"],
+                "model": row["model"]}
 
     def cards_of(self, arxiv_ids: Iterable[str]) -> dict[str, dict]:
         ids = [base_id(a) for a in arxiv_ids if a]
@@ -214,7 +294,7 @@ class Repo:
             "tldr": r["tldr"], "problem": r["problem"], "method": r["method"],
             "results": r["results"], "novelty": r["novelty"],
             "terms": db.loads(r["terms"], []), "model": r["model"],
-            "written_at": r["written_at"]} for r in rows}
+            "written_at": r["written_at"], "revision": r["revision"]} for r in rows}
 
     # ------------------------------------------------------------------ 人的状态
     def reading(self, paper_id: int) -> dict:
@@ -412,6 +492,36 @@ class Repo:
         return self.events_log.recent(limit=limit, op_prefix=op_prefix, actor=actor,
                                       target=target, since_seq=since_seq)
 
+    def operation_labels(self, operation_ids: Sequence[str]) -> dict[str, dict]:
+        """给"最近操作"列表补人话标签：动作（命令名）、对象、成败。
+
+        一次 SQL 取回这批操作的**全部**事件再归并（不是每个操作查一遍）：
+        - 动作 = `command.*` 事件去掉前缀；
+        - 对象 = 第一个非 execution/command 事件的目标（论文编号或草稿 id）；
+        - 成败 = 命令审计里的 `ok`。
+        认不出来的操作不给标签（页面回落到框架给的事件名），不编。
+        """
+        ids = [str(value) for value in operation_ids if value]
+        if not ids:
+            return {}
+        marks = ",".join("?" * len(ids))
+        rows = self.conn.execute(
+            f"SELECT operation_id, op, target, actor, after FROM events"
+            f" WHERE operation_id IN ({marks}) ORDER BY seq", ids).fetchall()
+        labels: dict[str, dict] = {}
+        for row in rows:
+            item = labels.setdefault(str(row["operation_id"]),
+                                     {"action": "", "target_label": "", "ok": None})
+            op = str(row["op"])
+            if op.startswith("command."):
+                item["action"] = op[len("command."):]
+                payload = db.loads(row["after"], {})
+                if isinstance(payload, dict):
+                    item["ok"] = bool(payload.get("ok", True))
+            elif not op.startswith("execution.") and not item["target_label"]:
+                item["target_label"] = str(row["target"] or "")
+        return labels
+
     def signal_events(self) -> list[dict]:
         rows = self.conn.execute(
             "SELECT seq, ts, target, op FROM events WHERE op LIKE 'signal:%'"
@@ -451,48 +561,75 @@ class Repo:
         row = self.conn.execute("SELECT * FROM drafts WHERE title=?", (str(title),)).fetchone()
         return self._draft_dict(row) if row else None
 
+    @transactional
     def save_draft(self, *, kind: str, title: str, note: str, payload: dict,
-                   author: str = "ai", draft_id: int | None = None) -> int:
+                   author: str = "ai", draft_id: int | None = None,
+                   expected_revision: int | None = None) -> int:
         now = db.now_iso()
+        previous = self.draft(draft_id) if draft_id else self.draft_by_title(title)
+        self.check_revision(draft_id or title, previous, expected_revision)
+        if previous:
+            self.save_revision("draft", str(previous["id"]), previous)
+        if draft_id and previous is None:
+            raise ValueError(f"草稿 {draft_id} 不存在")
         if draft_id:
             self.conn.execute(
                 "UPDATE drafts SET kind=?, title=?, note=?, payload=?, author=?,"
-                " updated_at=? WHERE id=?",
+                " updated_at=?, revision=revision+1 WHERE id=?",
                 (kind, title, note, db.dumps(payload), author, now, int(draft_id)))
             self.conn.commit()
+            self.save_revision("draft", str(draft_id), self.draft(draft_id))
             return int(draft_id)
         cur = self.conn.execute(
             "INSERT INTO drafts (kind, title, note, payload, author, created_at, updated_at)"
             " VALUES (?,?,?,?,?,?,?) ON CONFLICT(title) DO UPDATE SET"
             " kind=excluded.kind, note=excluded.note, payload=excluded.payload,"
-            " author=excluded.author, updated_at=excluded.updated_at",
+            " author=excluded.author, updated_at=excluded.updated_at, revision=drafts.revision+1",
             (kind, title, note, db.dumps(payload), author, now, now))
         self.conn.commit()
         row = self.conn.execute("SELECT id FROM drafts WHERE title=?", (title,)).fetchone()
-        return int(row["id"]) if row else int(cur.lastrowid or 0)
+        identity = int(row["id"]) if row else int(cur.lastrowid or 0)
+        self.save_revision("draft", str(identity), self.draft(identity))
+        return identity
+
+    def _draft_row(self, ident: str | int | None, columns: str = "*"):
+        """按 id/标题找草稿行；**纯数字先当 id，找不到再当标题**。
+
+        两条读取路径（完整 `draft` 与轻量 `draft_meta`）共用这一处查找规则，
+        免得"按 id 还是按标题"出现第二份实现。
+        """
+        sql = f"SELECT {columns} FROM drafts"
+        if ident is None:
+            return self.conn.execute(
+                f"{sql} ORDER BY updated_at DESC, id DESC LIMIT 1").fetchone()
+        if isinstance(ident, int) or str(ident).isdigit():
+            row = self.conn.execute(f"{sql} WHERE id=?", (int(ident),)).fetchone()
+            if row is not None:
+                return row
+        return self.conn.execute(f"{sql} WHERE title=?", (str(ident),)).fetchone()
 
     def draft(self, ident: str | int | None = None) -> dict | None:
-        if ident is None:
-            row = self.conn.execute(
-                "SELECT * FROM drafts ORDER BY updated_at DESC, id DESC LIMIT 1").fetchone()
-        elif isinstance(ident, int) or str(ident).isdigit():
-            # 纯数字既可能是 id 也可能是标题（「1024」这种情景名很常见）：
-            # **先按 id 找，找不到再当标题**。设置项里存的是真 id ⇒ 内部调用不受影响；
-            # 用户/AI 给的名字 ⇒ 落到标题上（实测：只认 id 时「1024」读不到自己）。
-            row = self.conn.execute("SELECT * FROM drafts WHERE id=?", (int(ident),)).fetchone()
-            if row is None:
-                row = self.conn.execute(
-                    "SELECT * FROM drafts WHERE title=?", (str(ident),)).fetchone()
-        else:
-            row = self.conn.execute("SELECT * FROM drafts WHERE title=?", (str(ident),)).fetchone()
+        row = self._draft_row(ident)
         return self._draft_dict(row) if row else None
+
+    def draft_meta(self, ident: str | int | None = None) -> dict | None:
+        """草稿的轻量元数据：**不读 payload**（大网络稿一次解码就是几十 KB）。"""
+        row = self._draft_row(ident,
+                              "id, kind, title, note, revision, created_at, updated_at,"
+                              " LENGTH(payload) AS size")
+        if row is None:
+            return None
+        return {"id": row["id"], "kind": row["kind"], "title": row["title"],
+                "note": row["note"], "revision": row["revision"],
+                "created_at": row["created_at"], "updated_at": row["updated_at"],
+                "bytes": int(row["size"] or 0)}
 
     @staticmethod
     def _draft_dict(row) -> dict:
         return {"id": row["id"], "kind": row["kind"], "title": row["title"],
                 "note": row["note"], "payload": db.loads(row["payload"], {}),
                 "author": row["author"], "created_at": row["created_at"],
-                "updated_at": row["updated_at"]}
+                "updated_at": row["updated_at"], "revision": row["revision"]}
 
     def drafts(self, *, kind: str = "") -> list[dict]:
         if kind:
@@ -504,16 +641,31 @@ class Repo:
                 "SELECT * FROM drafts ORDER BY updated_at DESC, id DESC").fetchall()
         return [self._draft_dict(r) for r in rows]
 
-    def rename_draft(self, draft_id: int, title: str) -> bool:
+    @transactional
+    def rename_draft(self, draft_id: int, title: str, *, expected_revision=None) -> bool:
+        previous = self.draft(draft_id)
+        self.check_revision(draft_id, previous, expected_revision)
+        if previous is None:
+            return False
+        self.save_revision("draft", str(draft_id), previous)
         try:
-            self.conn.execute("UPDATE drafts SET title=?, updated_at=? WHERE id=?",
+            self.conn.execute("UPDATE drafts SET title=?, updated_at=?, revision=revision+1 WHERE id=?",
                               (title, db.now_iso(), int(draft_id)))
             self.conn.commit()
+            self.save_revision("draft", str(draft_id), self.draft(draft_id))
             return True
-        except Exception:  # noqa: BLE001  唯一约束
+        except sqlite3.IntegrityError:
+            # The transaction is rollback-only after a failed statement.
+            # Let the outer boundary roll it back before translating the error.
+            raise ValueError("已有同名草稿") from None
             return False
 
-    def delete_draft(self, draft_id: int) -> bool:
+    @transactional
+    def delete_draft(self, draft_id: int, *, expected_revision=None) -> bool:
+        previous = self.draft(draft_id)
+        self.check_revision(draft_id, previous, expected_revision)
+        if previous:
+            self.save_revision("draft", str(draft_id), previous)
         cur = self.conn.execute("DELETE FROM drafts WHERE id=?", (int(draft_id),))
         self.conn.commit()
         return cur.rowcount > 0

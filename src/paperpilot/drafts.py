@@ -281,5 +281,6 @@ def checkup(repo: Repo, kind: str, payload: dict, *, recent_days: float = 7.0,
 
 def describe(draft: dict) -> dict:
     return {"id": draft["id"], "kind": draft["kind"], "title": draft["title"],
-            "note": draft["note"], "count": len(entry_ids(draft["kind"], draft["payload"])),
+            "note": draft["note"], "revision": draft["revision"],
+            "count": len(entry_ids(draft["kind"], draft["payload"])),
             "created_at": draft["created_at"], "updated_at": draft["updated_at"]}

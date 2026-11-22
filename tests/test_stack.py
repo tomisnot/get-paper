@@ -7,6 +7,9 @@ import pytest
 from mecha.authority import Mode
 from mecha.errors import MechaError
 
+from paperpilot.config import Settings
+from paperpilot.context import build_context
+from paperpilot.mecha_adapter import config as config_mod
 from paperpilot.mecha_adapter.commands import _handler_adapter
 from paperpilot.mecha_adapter.scope import build_scope_policy
 from paperpilot.mecha_adapter.stack import build_stack
@@ -53,17 +56,31 @@ def test_long_lists_are_capped_and_say_so(stack, paper):
     assert truncated["where"]
 
 
-def test_boot_does_not_rewrite_unchanged_config(ctx, tmp_path):
-    """每次启动都 seed 一遍会把事件流淹掉；值没变就不该留痕。"""
+def test_boot_restores_saved_config_and_only_seeds_missing_keys(ctx, tmp_path):
     first = build_stack(ctx, root=tmp_path / "boot1")
-    before = first.repo.conn.execute(
-        "SELECT COUNT(*) c FROM events WHERE actor='bootstrap'").fetchone()["c"]
-    first.close()
-    second = build_stack(ctx, root=tmp_path / "boot2")
-    after = second.repo.conn.execute(
-        "SELECT COUNT(*) c FROM events WHERE actor='bootstrap'").fetchone()["c"]
-    second.close()
-    assert after == before
+    try:
+        assert set(first.gate.snapshot) == set(config_mod.CONFIG_KEYS)
+        first.gate.set(first.channels["human"], "half_life_days", 45, reason="test")
+        before = first.software.history.last_seq
+    finally:
+        first.close()
+
+    defaults = Settings(data_dir=ctx.settings.data_dir, half_life_days=30)
+    restarted = build_context(settings=defaults)
+    try:
+        assert restarted.settings.half_life_days == 30
+        second = build_stack(restarted, root=tmp_path / "boot2")
+        try:
+            assert second.gate.snapshot["half_life_days"] == 45
+            assert second.settings.half_life_days == 45
+            assert second.software.history.last_seq == before
+            config_mod.seed(second.gate, Settings(half_life_days=30))
+            assert second.gate.snapshot["half_life_days"] == 45
+            assert second.software.history.last_seq == before
+        finally:
+            second.close()
+    finally:
+        restarted.close()
 
 
 def test_score_papers_covers_the_whole_window(stack, paper):
@@ -112,6 +129,50 @@ def test_write_tool_goes_through_gate_and_leaves_operation_id(stack, paper):
     assert any(event["op"] == "command.star_paper" for event in audits)
     writes = [event for event in stack.repo.events(op_prefix="star_paper")]
     assert writes and writes[0]["operation_id"]
+
+
+def test_observation_uses_bounded_sqlite_reads_after_restart(ctx, tmp_path, paper, monkeypatch):
+    first = build_stack(ctx, root=tmp_path / "first")
+    try:
+        aid = paper()
+        receipt = first.invoke("write_linear", {
+            "title": "Observation", "entries": [{"arxiv_id": aid, "why": "test"}],
+        })
+        assert not receipt["is_error"], receipt
+        assert first.software.runs.list() == []
+        operation_id = receipt["operation_id"]
+        result_ref = receipt["result_ref"]
+        expected = first.software.monitor.read().summary
+    finally:
+        first.close()
+
+    original_since = ctx.repo.events_log.since
+
+    def forbid_full_replay(seq, **options):
+        assert seq > 0
+        return original_since(seq, **options)
+
+    monkeypatch.setattr(ctx.repo.events_log, "since", forbid_full_replay)
+    second = build_stack(ctx, root=tmp_path / "second")
+    try:
+        monitor = second.software.monitor
+        first_page = monitor.list_operations(limit=1)
+        assert first_page["operations"][0]["operation_id"] == operation_id
+        assert first_page["coverage"]["storage"]["first_seq"] == 1
+        facts = monitor.query_operation(operation_id)
+        assert facts["history"]["events"][-1]["op"] == "execution.finished"
+        assert result_ref in facts["result_refs"]
+        assert monitor.read().summary == expected
+        history = second.software.history
+        with history.transaction():
+            history.append_history("command.pending", after={"ok": False},
+                                   operation_id=operation_id)
+            observed = monitor.query_operation(operation_id)["history"]["events"]
+            assert observed == facts["history"]["events"]
+            assert monitor.read().summary == expected
+        assert monitor.read().summary["failed_writes"] == expected["failed_writes"] + 1
+    finally:
+        second.close()
 
 
 def test_write_linear_is_incremental_and_returns_checkup(stack, paper):
@@ -210,3 +271,113 @@ def test_none_means_default_for_optional_params():
     assert wrapped(context=None, regions=None, days=None) == "quant-ph"
     assert seen == {"regions": "quant-ph", "days": 3}
     assert wrapped(context=None, regions="cond-mat") == "cond-mat"
+
+def test_result_describe_is_cheap_and_read_reads_payload(stack, paper, monkeypatch):
+    """describe 只读元数据（不解码草稿正文），read 才取内容；固定修订指向历史版本。"""
+    aid = paper("2610.03001")
+    first = stack.invoke("write_linear", {
+        "title": "结果读面", "entries": [{"arxiv_id": aid, "why": "第一版"}],
+        "expected_revision": 0}, side="ai")
+    assert not first["is_error"], first
+    ref_first = first["result_ref"]
+    second = stack.invoke("write_linear", {
+        "title": "结果读面", "entries": [{"arxiv_id": aid, "why": "第二版"}],
+        "expected_revision": 1}, side="ai")
+    assert not second["is_error"], second
+    ref_current = second["result_ref"]
+
+    original = stack.repo.draft
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("describe 读了整份草稿")
+
+    monkeypatch.setattr(stack.repo, "draft", forbidden)
+    described = stack.software.results.describe(ref_first)
+    assert described["availability"] == "available", described
+    assert described["revision"] == 1
+    assert "value" not in described          # 正文不在 describe 里
+    assert described["operation_id"]         # 来源操作可回查
+    assert described["bytes"] > 0
+
+    current = stack.software.results.describe(
+        stack.software.results.reference("gp_draft", str(second["value"]["draft_id"])))
+    assert current["availability"] == "available", current
+    assert current["revision"] == 2
+    assert current["title"] == "结果读面"
+    assert "payload" not in current
+
+    expired = stack.software.results.describe({**ref_first, "revision": 99})
+    assert expired["availability"] == "expired"
+    assert expired["revision"] == 2
+    monkeypatch.setattr(stack.repo, "draft", original)
+    assert stack.software.results.read(ref_first)["payload"]["entries"][0]["why"] == "第一版"
+    assert stack.software.results.read(ref_current)["payload"]["entries"][0]["why"] == "第二版"
+
+
+def test_card_result_is_revision_addressed(stack, paper):
+    aid = paper("2610.03002")
+    receipt = stack.invoke("write_card", {"arxiv_id": aid, "tldr": "一句话"}, side="ai")
+    assert not receipt["is_error"], receipt
+    described = stack.software.results.describe(receipt["result_ref"])
+    assert described["availability"] == "available"
+    assert described["revision"] == 1
+    assert "value" not in described
+    assert stack.software.results.read(receipt["result_ref"])["tldr"] == "一句话"
+    missing = stack.software.results.describe(
+        stack.software.results.reference("gp_card", "2610.99999"))
+    assert missing["availability"] == "missing"
+
+def test_draft_write_records_input_basis_without_run(stack, paper):
+    """草稿写的"读基"进执行事实（不建运行记录）——操作页能回答"基于哪一版"。"""
+    aid = paper("2610.03003")
+    first = stack.invoke("write_linear", {
+        "title": "读基", "entries": [{"arxiv_id": aid, "why": "a"}],
+        "expected_revision": 0}, side="ai")
+    assert not first["is_error"], first
+    second = stack.invoke("write_linear", {
+        "title": "读基", "entries": [{"arxiv_id": aid, "why": "b"}],
+        "expected_revision": 1}, side="ai")
+    assert not second["is_error"], second
+    facts = stack.software.monitor.query_operation(second["operation_id"])
+    started = [event for event in facts["history"]["events"]
+               if event["op"] == "execution.started"]
+    assert started and started[0]["after"]["input_ref"] == {
+        "kind": "gp_draft", "id": "读基", "revision": 1}
+    assert stack.software.runs.list() == []
+
+def test_write_card_updates_only_given_fields(stack, paper):
+    """增量写卡：没给的字段保持原样，显式空串才是清空。"""
+    aid = paper("2610.03100")
+    full = stack.invoke("write_card", {
+        "arxiv_id": aid, "tldr": "总括", "problem": "问题", "method": "方法",
+        "results": "结果", "novelty": "贡献", "terms": "neutral atom, tweezer"}, side="ai")
+    assert not full["is_error"], full
+    part = stack.invoke("write_card", {"arxiv_id": aid, "tldr": "新总括"}, side="ai")
+    assert not part["is_error"], part
+    card = stack.repo.card(stack.repo.paper(aid)["id"])
+    assert card["tldr"] == "新总括"
+    assert card["problem"] == "问题" and card["results"] == "结果"
+    assert card["terms"] == ["neutral atom", "tweezer"]
+    cleared = stack.invoke("write_card", {"arxiv_id": aid, "problem": ""}, side="ai")
+    assert not cleared["is_error"], cleared
+    card = stack.repo.card(stack.repo.paper(aid)["id"])
+    assert card["problem"] == "" and card["results"] == "结果"
+    nothing = stack.invoke("write_card", {"arxiv_id": aid}, side="ai")
+    assert nothing["is_error"] is True
+    assert nothing["error"]["info"]["kind"] == "bad_params"
+
+def test_read_tools_report_stale_profile_without_rebuilding(stack, paper):
+    """画像读面（read_profile / score_papers / sample）只报旧、不写账、不重算。"""
+    aid = paper("2610.03200")
+    stack.invoke_human("record_signal", arxiv_id=aid, signal="star")
+    before = len(stack.repo.events(limit=10000))
+    read = stack.tools.execute("read_profile", {})
+    score = stack.tools.execute("score_papers", {"days": 365})
+    sample = stack.tools.execute("sample", {"n": 1, "days": 365})
+    assert read["is_error"] is False and read["value"]["profile"]["stale"] is True
+    assert score["is_error"] is False and score["value"]["profile_stale"] is True
+    assert sample["is_error"] is False and sample["value"]["profile_stale"] is True
+    assert len(stack.repo.events(limit=10000)) == before
+    assert not any(event["op"] == "profile.rebuilt" for event in stack.repo.events(limit=1000))
+    stack.invoke("recompute_weights", {}, side="ai")
+    assert stack.tools.execute("read_profile", {})["value"]["profile"]["stale"] is False

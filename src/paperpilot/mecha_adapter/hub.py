@@ -15,14 +15,16 @@ from __future__ import annotations
 
 import argparse
 import os
-import socket
 import threading
 from pathlib import Path
 
 from mecha.authority import Mode
+from mecha.errors import MechaError
+from mecha.portfile import PortBinding, ensure_free
 from mecha.providers.mcp import McpEndpoint
-from mecha.software_control import (CONTROL_PORT_FILE, build_control_registry,
-                                    start_control_endpoint)
+from mecha.host.software_control import (
+    CONTROL_PORT_FILE, build_control_registry, start_control_endpoint,
+)
 
 from ..config import load_settings
 from ..context import build_context
@@ -33,17 +35,6 @@ from .tools import INSTRUCTIONS
 MCP_SERVER_NAME = "paperpilot"
 MCP_PORT_FILE = ".mcp-port"
 COCKPIT_PORT_FILE = ".cockpit-port"
-
-
-def port_free(host: str, port: int) -> bool:
-    """这个端口现在能 bind 吗（起 Web 前的**响亮**前置检查）。"""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            sock.bind((host, int(port)))
-            return True
-        except OSError:
-            return False
 
 
 def start_mcp(stack: Stack, *, port_file: Path, log=None) -> McpEndpoint:
@@ -113,28 +104,6 @@ def should_open_browser(flag: str = "auto", env: dict | None = None) -> bool:
                 or str(source.get("MECHA_INITIAL_MODE", "")).strip())
 
 
-def open_when_ready(url: str, *, host: str = "127.0.0.1", port: int = 0,
-                    timeout: float = 30.0) -> None:
-    """等端口真的在听再开浏览器（否则会打开一个"无法访问"的页）。
-
-    轮询 TCP 连接，超时就放弃并出声——**不静默**：打不开是因为服务没起来，
-    这本身是该被看见的事实。
-    """
-    import socket
-    import time
-    import webbrowser
-
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            with socket.create_connection((host, port), timeout=0.5):
-                webbrowser.open(url)
-                return
-        except OSError:
-            time.sleep(0.3)
-    print(f"[paperpilot] 工作台 {url} 在 {timeout:.0f}s 内没起来，没有打开浏览器")
-
-
 def main(argv=None) -> int:
     args = _parser().parse_args(argv)
     settings = load_settings(Path(args.settings) if args.settings else None)
@@ -180,12 +149,14 @@ def _serve(stack: Stack, args) -> int:
     panel_url = f"http://{host}:{port}"
 
     # 先验端口再起别的面：半启动状态（工具面起来了、人面没有）比直接失败更难查——
-    # 这正是"面板能开但内容是旧的"那类假绿的来源。
-    if not args.no_web and not port_free(host, port):
-        print(f"[paperpilot] 端口 {port} 已被占用，Web 起不来。"
-              f"先关掉占它的进程（可能是上一轮启动的实例），再重试。")
-        stack.close()
-        return 2
+    # 这正是"面板能开但内容是旧的"那类假绿的来源。预检与就绪判定都用框架的 portfile。
+    if not args.no_web:
+        try:
+            ensure_free(host, port, label="Web 工作台")
+        except MechaError as exc:
+            print(f"[paperpilot] {exc.teaching_text()}")
+            stack.close()
+            return 2
 
     mcp = start_mcp(stack, port_file=root / MCP_PORT_FILE, log=print)
     cockpit = start_cockpit(stack, port_file=root / COCKPIT_PORT_FILE, log=print)
@@ -204,9 +175,9 @@ def _serve(stack: Stack, args) -> int:
 
             print(f"[paperpilot] 工作台 {panel_url}")
             if should_open_browser(getattr(args, "open_browser", "auto")):
-                threading.Thread(
-                    target=open_when_ready, args=(panel_url,),
-                    kwargs={"host": host, "port": port}, daemon=True).start()
+                binding = PortBinding(host=host)
+                binding.adopt(port)
+                binding.open_when_ready("/", timeout=30.0, log=print)
             uvicorn.run(create_app(stack), host=host, port=port, log_level="warning")
     except KeyboardInterrupt:
         pass

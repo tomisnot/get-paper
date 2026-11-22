@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -113,6 +114,7 @@ CREATE INDEX IF NOT EXISTS ix_events_op   ON events(op);
 CREATE INDEX IF NOT EXISTS ix_events_ts   ON events(ts);
 CREATE INDEX IF NOT EXISTS ix_events_tgt  ON events(target);
 CREATE INDEX IF NOT EXISTS ix_events_opid ON events(operation_id);
+CREATE INDEX IF NOT EXISTS ix_events_state ON events(target) WHERE kind = 'state';
 
 CREATE TABLE IF NOT EXISTS profile_weights (
     kind       TEXT NOT NULL,
@@ -186,33 +188,99 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
 class LockedConnection:
     """一个连接、多线程访问（FastAPI 的同步端点跑在线程池里）。
 
-    只把 `execute` / `commit` 这类会碰 SQLite 状态的方法串行化，
-    其余属性透传——够用，且不必让每个调用点都记得加锁。
+    普通语句逐次加锁。显式 transaction 在整个业务操作内持锁，
+    底层 commit 加入外层事务，嵌套失败使外层回滚。
     """
 
     def __init__(self, conn: sqlite3.Connection):
         self._conn = conn
         self._lock = threading.RLock()
+        self._transaction_depth = 0
+        self._rollback_only = False
+        self._after_commit = []
+
+    @contextmanager
+    def transaction(self):
+        """Hold the connection for the complete operation. Nested scopes join it."""
+        with self._lock:
+            if self._transaction_depth:
+                self._transaction_depth += 1
+                try:
+                    yield self
+                except BaseException:
+                    self._rollback_only = True
+                    raise
+                finally:
+                    self._transaction_depth -= 1
+                return
+            if self._conn.in_transaction:
+                raise RuntimeError("connection already has an unmanaged transaction")
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._transaction_depth = 1
+            self._rollback_only = False
+            self._after_commit = []
+            callbacks = []
+            try:
+                yield self
+                if self._rollback_only:
+                    raise RuntimeError("nested transaction marked rollback-only")
+                self._commit_transaction()
+                callbacks = self._after_commit
+            except BaseException:
+                self._conn.rollback()
+                raise
+            finally:
+                self._transaction_depth = 0
+                self._rollback_only = False
+                self._after_commit = []
+            for callback in callbacks:
+                callback()
+
+    def after_commit(self, callback) -> None:
+        with self._lock:
+            if self._transaction_depth:
+                self._after_commit.append(callback)
+            else:
+                callback()
+
+    def _commit_transaction(self):
+        self._conn.commit()
 
     def execute(self, *args, **kwargs):
         with self._lock:
-            return self._conn.execute(*args, **kwargs)
+            try:
+                return self._conn.execute(*args, **kwargs)
+            except BaseException:
+                if self._transaction_depth:
+                    self._rollback_only = True
+                raise
 
     def executemany(self, *args, **kwargs):
         with self._lock:
-            return self._conn.executemany(*args, **kwargs)
+            try:
+                return self._conn.executemany(*args, **kwargs)
+            except BaseException:
+                if self._transaction_depth:
+                    self._rollback_only = True
+                raise
 
     def executescript(self, *args, **kwargs):
         with self._lock:
+            if self._transaction_depth:
+                raise RuntimeError("executescript cannot participate in an active transaction")
             return self._conn.executescript(*args, **kwargs)
 
     def commit(self) -> None:
         with self._lock:
-            self._conn.commit()
+            if not self._transaction_depth:
+                self._conn.commit()
 
     def rollback(self) -> None:
         with self._lock:
-            self._conn.rollback()
+            if self._transaction_depth:
+                self._rollback_only = True
+            else:
+                self._conn.rollback()
 
     def close(self) -> None:
         with self._lock:
@@ -225,6 +293,13 @@ class LockedConnection:
 def init_db(conn: sqlite3.Connection) -> None:
     _migrate_events(conn)
     conn.executescript(SCHEMA)
+    for table in ("cards", "drafts"):
+        if "revision" not in _columns(conn, table):
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
+    conn.execute("CREATE TABLE IF NOT EXISTS object_revisions ("
+                 "kind TEXT NOT NULL, identity TEXT NOT NULL, revision INTEGER NOT NULL,"
+                 "content TEXT NOT NULL, operation_id TEXT NOT NULL DEFAULT '',"
+                 "created_at TEXT NOT NULL, PRIMARY KEY(kind, identity, revision))")
     _finish_events_migration(conn)
     conn.commit()
 
