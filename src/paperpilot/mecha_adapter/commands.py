@@ -11,12 +11,14 @@ import inspect
 import json
 from dataclasses import replace
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from mecha.commands import CommandResult, define_command
 from mecha.errors import MechaError
 from mecha.operations import current_operation
 
 from .. import drafts as draft_lib
+from .. import files as files_lib
 from .. import scoring
 from ..arxiv_client import ArxivError
 from ..context import Context
@@ -77,7 +79,7 @@ DRAFT_WRITE_COMMANDS = ("write_linear", "write_network", "rename_draft", "delete
 
 #: 先做网络请求、再单独提交一个数据库批次的命令。
 #: 它们不套命令级事务：网络等待不能占着数据库事务（框架的同一纪律）。
-NETWORK_COMMANDS = ("fetch_paper", "fetch_papers", "fetch_query",
+NETWORK_COMMANDS = ("fetch_paper", "fetch_papers", "fetch_query", "fetch_fulltext",
                     "sync_citations", "sync_cited_by")
 
 
@@ -305,6 +307,206 @@ def build_commands(ctx: Context, software) -> list[str]:
                                "title": {"type": "string"}},
                               ["arxiv_id", "new", "title"]),
     ), fetch_paper)
+
+
+    # ------------------------------------------------------------------ 全文（按需）
+    def _file_store() -> files_lib.FileStore:
+        return files_lib.FileStore(Path(settings.data_dir) / "files")
+
+    def _export_pdf_url(paper: dict, aid: str) -> str:
+        """PDF 走 export 主机：本机实测 arxiv.org/pdf 会 TLS 失败，export 路径一致。"""
+        url = paper.get("pdf_url") or f"https://arxiv.org/pdf/{aid}"
+        return url.replace("https://arxiv.org/pdf/", "https://export.arxiv.org/pdf/", 1)
+
+    def fetch_fulltext(arxiv_id: str, kinds: str = "pdf,html,txt") -> CommandResult:
+        """按需抓全文。**正常流程不会调它**：只有用户明确说要全文时才用。"""
+        aid = base_id(arxiv_id)
+        paper = repo.paper(aid)
+        if paper is None:
+            raise MechaError(f"库里没有 {aid}", kind="not_found", hint="先 fetch_paper")
+        wanted = [part.strip().lower() for part in (kinds or "pdf").replace("，", ",").split(",")
+                  if part.strip()]
+        bad = [kind for kind in wanted if kind not in files_lib.KINDS]
+        if bad:
+            raise MechaError(f"不支持的全文类型：{', '.join(bad)}", kind="bad_params",
+                             hint="kinds 用 pdf/html/txt，逗号分隔")
+        wanted = list(dict.fromkeys(wanted))
+        if "txt" in wanted and not ({"pdf", "html"} & set(wanted)):
+            raise MechaError("要 txt 就得同时要 pdf 或 html（txt 从它们抽）",
+                             kind="bad_params", hint="kinds=pdf,html,txt")
+        store = _file_store()
+        client = ctx.client()
+        statuses: dict[str, str] = {}
+        stored: list[dict] = []
+        pdf_body = b""
+        html_text = ""
+        version = paper.get("version") or ""
+        try:
+            if "pdf" in wanted:
+                url = _export_pdf_url(paper, aid)
+                result = client.download(url)
+                if result["ok"] and result["body"][:4] == b"%PDF":
+                    pdf_body = result["body"]
+                    blob = store.put(pdf_body)
+                    row = repo.put_file(aid, kind="pdf", version=version,
+                                        sha256=blob["sha256"], size=blob["bytes"],
+                                        mime=files_lib.MIME["pdf"], source_url=url,
+                                        origin="arxiv",
+                                        meta={"content_type": result["content_type"]})
+                    if row:
+                        stored.append(row)
+                    statuses["pdf"] = f"ok ({blob['bytes']} bytes)"
+                else:
+                    statuses["pdf"] = result["error"] or "返回的不是 PDF"
+            if "html" in wanted:
+                url = f"https://arxiv.org/html/{aid}" + (f"v{version}" if version else "")
+                result = client.download(url)
+                body = result["body"]
+                if result["ok"] and b"<html" in body[:4000].lower():
+                    blob = store.put(body)
+                    row = repo.put_file(aid, kind="html", version=version,
+                                        sha256=blob["sha256"], size=blob["bytes"],
+                                        mime=files_lib.MIME["html"], source_url=url,
+                                        origin="arxiv",
+                                        meta={"content_type": result["content_type"]})
+                    if row:
+                        stored.append(row)
+                    html_text = files_lib.html_to_text(body)
+                    statuses["html"] = f"ok ({blob['bytes']} bytes)"
+                else:
+                    statuses["html"] = result["error"] or "没有 HTML 版"
+            if "txt" in wanted:
+                text = html_text
+                if not text and pdf_body:
+                    try:
+                        text = files_lib.pdf_to_text(pdf_body)
+                    except Exception as exc:      # 扫描版/坏 PDF：保留 PDF，txt 报失败
+                        statuses["txt"] = f"PDF 抽文失败：{type(exc).__name__}"
+                if text:
+                    blob = store.put(text.encode("utf-8"))
+                    row = repo.put_file(aid, kind="txt", version=version,
+                                        sha256=blob["sha256"], size=blob["bytes"],
+                                        mime=files_lib.MIME["txt"], origin="arxiv",
+                                        meta={"extracted_from": "html" if html_text else "pdf"})
+                    if row:
+                        stored.append(row)
+                    statuses["txt"] = f"ok ({len(text)} 字)"
+                elif "txt" not in statuses:
+                    statuses["txt"] = "没有可抽的源"
+        finally:
+            client.close()
+        if not stored:
+            raise MechaError(f"{aid} 的全文没有抓到", kind="fetch_failed",
+                             hint="检查网络或稍后重试；也可以把文件放进 data/inbox 后 attach_file")
+        repo.record(op="file.fetched", target=aid, actor=_actor(),
+                    after={"statuses": statuses,
+                           "files": [{"kind": row["kind"], "bytes": row["bytes"],
+                                      "sha256": row["sha256"]} for row in stored]})
+        return _ok(arxiv_id=aid, statuses=statuses, files=stored,
+                   hint="read_text 可直接读 txt；页面「全文」卡可打开/下载")
+
+    register(define_command(
+        name="fetch_fulltext", scope=("fetch",), side_effect=True,
+        description="按需抓一篇的全文（PDF/HTML/TXT）。普通搜论文、看摘要**不需要**它；"
+                    "只有用户明确要全文时才调。",
+        parameters=_schema({"arxiv_id": _ID,
+                            "kinds": {"type": "string",
+                                      "description": "pdf,html,txt 的逗号组合，默认三者都要"}},
+                           ["arxiv_id"]),
+        output_schema=_out({"arxiv_id": {"type": "string"},
+                               "statuses": {"type": "object"},
+                               "files": {"type": "array"}},
+                              ["arxiv_id", "statuses", "files"]),
+    ), fetch_fulltext)
+
+    def attach_file(arxiv_id: str, filename: str, kind: str = "") -> CommandResult:
+        """把 data/inbox 里的文件挂到论文上；PDF/HTML 顺带抽一份 txt。"""
+        aid = base_id(arxiv_id)
+        paper = repo.paper(aid)
+        if paper is None:
+            raise MechaError(f"库里没有 {aid}", kind="not_found", hint="先 fetch_paper")
+        inbox = (Path(settings.data_dir) / "inbox").resolve()
+        candidate = (inbox / filename).resolve()
+        if inbox not in candidate.parents:
+            raise MechaError("只能从 data/inbox 里取文件", kind="bad_path",
+                             hint="把文件放到 data/inbox/ 下，再传文件名（可带子目录）")
+        if not candidate.is_file():
+            raise MechaError(f"data/inbox 里没有 {filename}", kind="not_found",
+                             hint="先上传或拷贝到 data/inbox/")
+        chosen = (kind or files_lib.kind_of(filename)).lower().strip()
+        if chosen not in files_lib.KINDS:
+            raise MechaError(f"不认识的全文类型 {chosen!r}", kind="bad_params",
+                             hint="kind 用 pdf/html/txt/image")
+        data = candidate.read_bytes()
+        store = _file_store()
+        blob = store.put(data)
+        row = repo.put_file(aid, kind=chosen, version=paper.get("version") or "",
+                            sha256=blob["sha256"], size=blob["bytes"],
+                            mime=files_lib.MIME.get(chosen, ""), origin="inbox",
+                            meta={"filename": filename})
+        stored = [row] if row else []
+        statuses = {chosen: f"ok ({blob['bytes']} bytes)"}
+        if chosen in ("pdf", "html"):
+            try:
+                text = (files_lib.pdf_to_text(data) if chosen == "pdf"
+                        else files_lib.html_to_text(data))
+            except Exception:
+                text = ""
+            if text:
+                t = store.put(text.encode("utf-8"))
+                trow = repo.put_file(aid, kind="txt", version=paper.get("version") or "",
+                                     sha256=t["sha256"], size=t["bytes"],
+                                     mime=files_lib.MIME["txt"], origin="inbox",
+                                     meta={"extracted_from": chosen, "filename": filename})
+                if trow:
+                    stored.append(trow)
+                    statuses["txt"] = f"ok ({len(text)} 字)"
+        repo.record(op="file.attached", target=aid, actor=_actor(),
+                    after={"filename": filename, "statuses": statuses,
+                           "files": [{"kind": item["kind"], "bytes": item["bytes"],
+                                      "sha256": item["sha256"]} for item in stored]})
+        return _ok(arxiv_id=aid, statuses=statuses, files=stored,
+                   hint="页面「全文」卡可打开/下载；read_text 读 txt")
+
+    register(define_command(
+        name="attach_file", scope=("library",), side_effect=True,
+        description="把 data/inbox/ 里的本地文件挂到论文上（用户自己放进去的全文）。",
+        parameters=_schema({"arxiv_id": _ID,
+                            "filename": {"type": "string",
+                                         "description": "data/inbox 下的文件名"},
+                            "kind": {"type": "string",
+                                     "description": "pdf/html/txt/image；省略则按后缀猜"}},
+                           ["arxiv_id", "filename"]),
+        output_schema=_out({"arxiv_id": {"type": "string"},
+                               "statuses": {"type": "object"},
+                               "files": {"type": "array"}},
+                              ["arxiv_id", "statuses", "files"]),
+    ), attach_file)
+
+    def delete_file(arxiv_id: str, kind: str, seq: int = 0) -> CommandResult:
+        aid = base_id(arxiv_id)
+        row = repo.file(aid, kind, int(seq))
+        if row is None:
+            raise MechaError(f"{aid} 没有 {kind} 全文", kind="not_found",
+                             hint="先看 read_paper 的 files")
+        repo.delete_file(aid, kind, int(seq))
+        repo.record(op="file.removed", target=aid, actor=_actor(),
+                    before={"kind": kind, "seq": int(seq), "sha256": row["sha256"]})
+        return _ok(arxiv_id=aid, kind=kind, seq=int(seq), removed=True)
+
+    register(define_command(
+        name="delete_file", scope=("library",), side_effect=True,
+        description="移除一份全文登记（字节留在内容库，不删文件）。",
+        parameters=_schema({"arxiv_id": _ID,
+                            "kind": {"type": "string",
+                                     "description": "全文类型：pdf/html/txt/image"},
+                            "seq": {"type": "integer",
+                                    "description": "同类文件的序号，默认 0"}},
+                           ["arxiv_id", "kind"]),
+        output_schema=_out({"arxiv_id": {"type": "string"}, "kind": {"type": "string"},
+                               "removed": {"type": "boolean"}},
+                              ["arxiv_id", "kind", "removed"]),
+    ), delete_file)
 
     # ------------------------------------------------------------------ 读过的凭证
     def write_card(arxiv_id: str, tldr: str | None = None, problem: str | None = None,

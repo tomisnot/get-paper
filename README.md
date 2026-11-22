@@ -63,7 +63,7 @@ python -m paperpilot call read_status -p '{}'   # 与 AI 走同一条门调一�
 | `/dashboard` 仪表盘 | 只读 | 最近操作、事件流、库规模、信号漏斗 |
 | `/settings` 设置 | 人控 | 草稿管理、系统参数、写权 |
 
-叶子页 `/papers/{arxiv_id}` 摊开一篇论文的全部状态；`/operations/{operation_id}` 摊开一笔操作的全部已提交事实（谁、何时、改了什么、产出哪个修订）。
+叶子页 `/papers/{arxiv_id}` 摊开一篇论文的全部状态；`/operations/{operation_id}` 摊开一笔操作的全部已提交事实（谁、何时、改了什么、产出哪个修订）。叶子页上可按需保存全文（PDF/HTML/TXT）或上传本地文件——**不是入库前置**，搜论文、看摘要不抓全文。
 **页面上的每个写操作都经命令面**（`stack.invoke_human`），不直写数据库。
 
 ## 目录
@@ -80,6 +80,7 @@ src/paperpilot/
   repo.py                数据访问（一处 SQL）
   scoring.py             特征、权重、衰减、打分、重算
   drafts.py              草稿校验 + 体检
+  files.py               全文文件库（内容寻址）+ HTML/PDF 抽文
   context.py             领域装配
   mecha_adapter/         mecha 接线层
     config.py              可写配置 schema + 校验 + 种入 Gate
@@ -92,10 +93,10 @@ src/paperpilot/
     hub.py                 进程入口（四个面）
   web/                   五页 + 叶子页
 scripts/import_legacy.py 一次性数据导入
-tests/                   57 个测试
+tests/                   64 个测试
 ```
 
-运行期数据分两处：`data/` 是业务库（论文 / 草稿 / 事件账），`.mecha/` 是框架实例身份与运行记录（instance.json、runs、jobs、artifacts）。备份或迁移时两个一起搬：只搬其中一个会丢同一台软件的身份或运行历史。
+运行期数据分两处：`data/` 是业务库（论文 / 草稿 / 事件账 / `files/` 全文 / `inbox/` 待挂文件），`.mecha/` 是框架实例身份与运行记录（instance.json、runs、jobs、artifacts）。备份或迁移时两个一起搬：只搬其中一个会丢同一台软件的身份或运行历史。
 
 ## 三条硬规则
 

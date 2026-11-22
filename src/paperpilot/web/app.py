@@ -19,20 +19,31 @@ from typing import Any
 
 import json
 import re
+import uuid
 
-from fastapi import FastAPI, Form, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from markupsafe import Markup, escape
 
-from .. import canvas, drafts as draft_lib, graphviz, scoring
+from .. import canvas, drafts as draft_lib, files as files_lib, graphviz, scoring
 from ..mecha_adapter import config as config_mod
 from ..mecha_adapter.stack import Stack
 
 HERE = Path(__file__).parent
 TEMPLATES = Jinja2Templates(directory=str(HERE / "templates"))
 LANE_LABEL = {"category": "分类", "term": "词面", "author": "作者"}
+
+
+def _size(value) -> str:
+    size = int(value or 0)
+    if size >= 1024 * 1024:
+        return f"{size / 1048576:.1f} MB"
+    return f"{max(1, round(size / 1024))} KB"
+
+
+TEMPLATES.env.filters["size"] = _size
 
 
 def _fmt(ts: str) -> str:
@@ -336,6 +347,55 @@ def create_app(stack: Stack) -> FastAPI:
         repo.record(op="signal:download", target=arxiv_id, actor="human",
                     after={"weight": settings.signal_weights["download"]})
         return RedirectResponse(target, status_code=303)
+
+    @app.post("/papers/{arxiv_id}/fulltext")
+    def fetch_fulltext_page(arxiv_id: str):
+        """人明确要全文时才抓；普通浏览不会走到这里。"""
+        msg = run(request=None, name="fetch_fulltext",
+                  args={"arxiv_id": arxiv_id, "kinds": "pdf,html,txt"})
+        return redirect(f"/papers/{arxiv_id}", msg)
+
+    @app.post("/papers/{arxiv_id}/files")
+    async def upload_paper_file(arxiv_id: str, file: UploadFile = File(...)):
+        inbox = Path(settings.data_dir) / "inbox"
+        inbox.mkdir(parents=True, exist_ok=True)
+        name = f"{uuid.uuid4().hex[:10]}-{Path(file.filename or 'upload.bin').name}"
+        target = inbox / name
+        target.write_bytes(await file.read())
+        try:
+            msg = run(request=None, name="attach_file",
+                      args={"arxiv_id": arxiv_id, "filename": name})
+        finally:
+            target.unlink(missing_ok=True)
+        return redirect(f"/papers/{arxiv_id}", msg)
+
+    @app.get("/papers/{arxiv_id}/file/{kind}")
+    def serve_paper_file(arxiv_id: str, kind: str, download: int = 0):
+        row = repo.file(arxiv_id, kind)
+        if row is None:
+            raise HTTPException(status_code=404, detail="没有这种全文")
+        path = files_lib.FileStore(Path(settings.data_dir) / "files").path(row["sha256"])
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="文件不在库里")
+        # 存档 HTML 可能带脚本：一律当纯文本看，不在同源执行。
+        media = ("text/plain; charset=utf-8" if kind == "html"
+                 else row["mime"] or files_lib.MIME.get(kind, "application/octet-stream"))
+        suffix = {"pdf": ".pdf", "html": ".html", "txt": ".txt", "image": ".bin"}.get(kind, "")
+        return FileResponse(path, media_type=media, filename=f"{arxiv_id}{suffix}",
+                            content_disposition_type="attachment" if download else "inline")
+
+    @app.get("/papers/{arxiv_id}/text", response_class=HTMLResponse)
+    def paper_text(request: Request, arxiv_id: str, offset: int = 0, limit: int = 20000):
+        view = repo.paper_view(arxiv_id)
+        if view is None:
+            return render(request, "missing.html", arxiv_id=arxiv_id)
+        row = repo.file(arxiv_id, "txt")
+        if row is None:
+            return redirect(f"/papers/{arxiv_id}", "这篇还没有 TXT 全文")
+        raw = files_lib.FileStore(Path(settings.data_dir) / "files").read(row["sha256"])
+        limit = max(1000, min(int(limit), 100000))
+        window = files_lib.text_window(raw.decode("utf-8", "replace"), offset, limit)
+        return render(request, "text.html", paper=view, file=row, limit=limit, **window)
 
     @app.post("/papers/{arxiv_id}/star")
     def toggle_star(arxiv_id: str, next_url: str = Form("")):

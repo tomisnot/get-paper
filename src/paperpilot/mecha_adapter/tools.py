@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import random
+from pathlib import Path
 
 from mecha.authority import register_authority_read
 from mecha.errors import MechaError
@@ -14,6 +15,7 @@ from mecha.projection import project
 from mecha.tools import ToolRegistry, define_tool
 
 from .. import drafts as draft_lib
+from .. import files as files_lib
 from .. import scoring
 from ..context import Context
 from . import config as config_mod
@@ -127,9 +129,31 @@ def build_tools(ctx: Context, software, *, policy=None, side: str = "ai") -> Too
         return {"paper": view}
 
     read_tool(
-        name="read_paper", description="一篇论文的全部状态：元数据、卡、人的状态、笔记、进过哪些草稿。",
+        name="read_paper", description="一篇论文的全部状态：元数据、卡、人的状态、笔记、进过哪些草稿、"
+                                      "已保存的全文文件。",
         parameters={"arxiv_id": {"type": "string"}}, required=["paper"],
         inputs=["arxiv_id"], execute=_read_paper)
+
+    def _read_text(arxiv_id: str, offset: int = 0, limit: int = 20000) -> dict:
+        view = _require_paper(arxiv_id)
+        row = repo.file(view["arxiv_id"], "txt")
+        if row is None:
+            raise MechaError(f"{view['arxiv_id']} 还没有可读的 TXT 全文", kind="no_fulltext",
+                             hint="用户明确要全文时再 fetch_fulltext(arxiv_id=…, kinds='pdf,html,txt')；"
+                                  "或把文件放进 data/inbox 后 attach_file")
+        raw = files_lib.FileStore(Path(settings.data_dir) / "files").read(row["sha256"])
+        window = files_lib.text_window(raw.decode("utf-8", "replace"), offset, limit)
+        return {"arxiv_id": view["arxiv_id"], **window,
+                "file": {"version": row["version"], "bytes": row["bytes"],
+                         "stale": row["stale"]}}
+
+    read_tool(
+        name="read_text", description="按字符窗口读一篇的 TXT 全文。没有全文时直接说没有，"
+                                      "不要假装读过。",
+        parameters={"arxiv_id": {"type": "string"},
+                    "offset": {"type": "integer", "default": 0},
+                    "limit": {"type": "integer", "default": 20000}},
+        required=["arxiv_id", "text", "total"], inputs=["arxiv_id"], execute=_read_text)
 
     read_tool(
         name="read_profile", description="读兴趣画像：三维 top、衰减后读数、熵、锚点、信号计数。",

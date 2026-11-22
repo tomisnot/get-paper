@@ -172,8 +172,73 @@ class Repo:
             "marks_count": self.conn.execute(
                 "SELECT COUNT(*) c FROM marks WHERE paper_id=?", (pid,)).fetchone()["c"],
             "in_drafts": self.drafts_of(paper["arxiv_id"]),
+            "files": self._files_for(pid, paper["version"]),
         })
         return paper
+
+    @staticmethod
+    def _file_dict(row, current_version: str) -> dict:
+        version = row["version"] or ""
+        return {"kind": row["kind"], "seq": row["seq"], "version": version,
+                "sha256": row["sha256"], "bytes": row["bytes"], "mime": row["mime"],
+                "source_url": row["source_url"], "origin": row["origin"],
+                "fetched_at": row["fetched_at"], "meta": db.loads(row["meta"], {}),
+                "stale": bool(version and current_version and version != current_version)}
+
+    def _files_for(self, paper_id: int, current_version: str) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT * FROM paper_files WHERE paper_id=? ORDER BY kind, seq",
+            (paper_id,)).fetchall()
+        return [self._file_dict(row, current_version) for row in rows]
+
+    def files_of(self, arxiv_id: str) -> list[dict]:
+        paper = self.paper(arxiv_id)
+        if paper is None:
+            return []
+        return self._files_for(paper["id"], paper["version"])
+
+    def file(self, arxiv_id: str, kind: str, seq: int = 0) -> dict | None:
+        paper = self.paper(arxiv_id)
+        if paper is None:
+            return None
+        row = self.conn.execute(
+            "SELECT * FROM paper_files WHERE paper_id=? AND kind=? AND seq=?",
+            (paper["id"], kind, int(seq))).fetchone()
+        return self._file_dict(row, paper["version"]) if row else None
+
+    @transactional
+    def put_file(self, arxiv_id: str, *, kind: str, seq: int = 0, version: str = "",
+                 sha256: str, size: int, mime: str = "", source_url: str = "",
+                 origin: str = "arxiv", operation_id: str = "",
+                 meta: dict | None = None) -> dict | None:
+        """登记一份全文；同一 (kind, seq) 覆盖为当前版本。"""
+        paper = self.paper(arxiv_id)
+        if paper is None:
+            return None
+        self.conn.execute(
+            "INSERT INTO paper_files (paper_id, kind, seq, version, sha256, bytes, mime,"
+            " source_url, origin, fetched_at, operation_id, meta)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
+            " ON CONFLICT(paper_id, kind, seq) DO UPDATE SET"
+            " version=excluded.version, sha256=excluded.sha256, bytes=excluded.bytes,"
+            " mime=excluded.mime, source_url=excluded.source_url, origin=excluded.origin,"
+            " fetched_at=excluded.fetched_at, operation_id=excluded.operation_id,"
+            " meta=excluded.meta",
+            (paper["id"], kind, int(seq), version or paper["version"], sha256, int(size),
+             mime, source_url, origin, db.now_iso(), operation_id, db.dumps(meta or {})))
+        self.conn.commit()
+        return self.file(arxiv_id, kind, seq)
+
+    @transactional
+    def delete_file(self, arxiv_id: str, kind: str, seq: int = 0) -> bool:
+        paper = self.paper(arxiv_id)
+        if paper is None:
+            return False
+        cur = self.conn.execute(
+            "DELETE FROM paper_files WHERE paper_id=? AND kind=? AND seq=?",
+            (paper["id"], kind, int(seq)))
+        self.conn.commit()
+        return cur.rowcount > 0
 
     def papers_by_ids(self, arxiv_ids: Iterable[str]) -> dict[str, dict]:
         ids = [base_id(a) for a in arxiv_ids if a]

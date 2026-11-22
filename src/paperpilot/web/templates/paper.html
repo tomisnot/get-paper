@@ -61,6 +61,41 @@
 </div>
 
 <section class="card">
+  <h2>全文 <span class="muted small">可选，不会自动抓</span></h2>
+  {% if paper.files %}
+  <table>
+    <tr><th>类型</th><th>大小</th><th>来源</th><th>存入</th><th></th></tr>
+    {% for file in paper.files %}
+    <tr>
+      <td>{{ file.kind | upper }}{% if file.stale %} <span class="badge warn">有新版</span>{% endif %}</td>
+      <td>{{ file.bytes | size }}</td>
+      <td>{{ file.origin }}</td>
+      <td class="muted small">{{ file.fetched_at | fmt }}</td>
+      <td>
+        <a href="/papers/{{ paper.arxiv_id }}/file/{{ file.kind }}" target="_blank" rel="noopener">打开</a>
+        · <a href="/papers/{{ paper.arxiv_id }}/file/{{ file.kind }}?download=1">下载</a>
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}
+  <p class="muted">还没有全文。正常看摘要不需要它；需要精读时再抓或上传。</p>
+  {% endif %}
+  <div class="row" style="margin-top:10px;">
+    <form method="post" action="/papers/{{ paper.arxiv_id }}/fulltext">
+      <button class="ghost">抓取 PDF/HTML/TXT</button>
+    </form>
+    <form method="post" action="/papers/{{ paper.arxiv_id }}/files" enctype="multipart/form-data">
+      <input type="file" name="file" accept=".pdf,.html,.htm,.txt,.md">
+      <button class="ghost">上传</button>
+    </form>
+    {% if paper.files | selectattr("kind", "equalto", "txt") | list %}
+    <a class="btn ghost" href="/papers/{{ paper.arxiv_id }}/text">读文本</a>
+    {% endif %}
+  </div>
+</section>
+
+<section class="card">
   <h2>摘要</h2>
   <p class="abstract">{{ paper.abstract }}</p>
 </section>

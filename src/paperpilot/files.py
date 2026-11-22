@@ -1,0 +1,143 @@
+"""论文全文：内容寻址的文件库 + 文本抽取。
+
+全文是**可选属性**：抓取/入库默认都不碰它，只有用户明确要求（MCP 的
+fetch_fulltext、页面上的「抓取全文」）或自己把文件放进 data/inbox/ 时才落库。
+字节放 data/files/<sha[:2]>/<sha>，SQLite 只存指针（paper_files），
+同一份 PDF 被多篇论文引用时只占一份。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import re
+from html.parser import HTMLParser
+from pathlib import Path
+
+#: 允许的全文类型。image 先留位（P2），暂不自动生成。
+KINDS = ("pdf", "html", "txt", "image")
+
+MIME = {
+    "pdf": "application/pdf",
+    "html": "text/html; charset=utf-8",
+    "txt": "text/plain; charset=utf-8",
+    "image": "application/octet-stream",
+}
+
+
+class FileStore:
+    """按内容哈希落盘；写一次、之后只读。"""
+
+    def __init__(self, root: str | Path):
+        self.root = Path(root)
+
+    def path(self, sha256: str) -> Path:
+        return self.root / sha256[:2] / sha256
+
+    def exists(self, sha256: str) -> bool:
+        return self.path(sha256).is_file()
+
+    def put(self, data: bytes) -> dict:
+        digest = hashlib.sha256(data).hexdigest()
+        target = self.path(digest)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not target.exists():
+            tmp = target.with_name(f".{digest[:12]}.tmp")
+            tmp.write_bytes(data)
+            tmp.replace(target)          # 同卷原子替换：不会留下半个文件
+        return {"sha256": digest, "bytes": len(data), "path": str(target)}
+
+    def read(self, sha256: str) -> bytes:
+        return self.path(sha256).read_bytes()
+
+
+def kind_of(filename: str) -> str:
+    suffix = Path(filename or "").suffix.lower()
+    if suffix == ".pdf":
+        return "pdf"
+    if suffix in (".html", ".htm"):
+        return "html"
+    if suffix in (".txt", ".md"):
+        return "txt"
+    if suffix in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
+        return "image"
+    return ""
+
+
+class _TextReader(HTMLParser):
+    """够用的 HTML→文本：跳过脚本/样式/公式，块级标签换行。"""
+
+    SKIP = {"script", "style", "noscript", "svg", "math", "nav", "footer", "header"}
+    BLOCK = {"p", "div", "section", "article", "main", "h1", "h2", "h3", "h4",
+             "h5", "h6", "li", "tr", "br", "pre", "blockquote", "table",
+             "figure", "figcaption", "dt", "dd"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._skip = 0
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag in self.SKIP:
+            self._skip += 1
+        elif tag in self.BLOCK:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self.SKIP:
+            self._skip = max(0, self._skip - 1)
+        elif tag in self.BLOCK:
+            self.parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip:
+            return
+        text = " ".join(data.split())
+        if text:
+            self.parts.append(text + " ")
+
+    def text(self) -> str:
+        return normalize_text("".join(self.parts))
+
+
+def html_to_text(raw: bytes) -> str:
+    parser = _TextReader()
+    try:
+        parser.feed(raw.decode("utf-8", "replace"))
+    except Exception:                     # 坏 HTML 不该让整次抓取失败
+        return ""
+    return parser.text()
+
+
+def pdf_to_text(raw: bytes) -> str:
+    """抽 PDF 正文。pypdf 是纯 Python，慢一点但不用装原生库。"""
+    from pypdf import PdfReader
+
+    reader = PdfReader(io.BytesIO(raw))
+    pages = []
+    for page in reader.pages:
+        try:
+            pages.append(page.extract_text() or "")
+        except Exception:                 # 单页坏了不影响其余页
+            pages.append("")
+    return normalize_text("\n\n".join(pages))
+
+
+def normalize_text(text: str) -> str:
+    text = (text or "").replace("\r\n", "\n").replace("\r", "\n").replace("\xa0", " ")
+    lines = [line.rstrip() for line in text.split("\n")]
+    text = "\n".join(lines)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def text_window(text: str, offset: int = 0, limit: int = 20000) -> dict:
+    """按字符切片；不用行号，是因为不同抽取器的换行不可靠。"""
+    total = len(text)
+    start = max(0, min(int(offset), total))
+    limit = max(1, int(limit))
+    end = min(total, start + limit)
+    return {"total": total, "offset": start, "end": end,
+            "text": text[start:end],
+            "next_offset": end if end < total else None}

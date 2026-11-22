@@ -164,6 +164,31 @@ class ArxivClient:
                 self._sleep(self.min_interval * (attempt + 1))
         raise ArxivError(last_error or "arXiv 请求失败")
 
+    def download(self, url: str) -> dict:
+        """下载二进制（PDF/HTML）。404/403 不重试；429 与网络错误按间隔重试。"""
+        last_error = ""
+        for attempt in range(self.retries):
+            self._throttle()
+            try:
+                response = self._http().get(url)
+                if response.status_code in (403, 404, 410):
+                    return {"ok": False, "status": response.status_code, "body": b"",
+                            "content_type": "", "error": f"HTTP {response.status_code}"}
+                if response.status_code == 429:
+                    last_error = "429 限速"
+                    self._sleep(self.min_interval * (attempt + 2))
+                    continue
+                response.raise_for_status()
+                return {"ok": True, "status": response.status_code,
+                        "body": response.content,
+                        "content_type": response.headers.get("content-type", ""),
+                        "error": ""}
+            except httpx.HTTPError as exc:
+                last_error = f"{type(exc).__name__}: {exc}"
+                self._sleep(self.min_interval * (attempt + 1))
+        return {"ok": False, "status": 0, "body": b"", "content_type": "",
+                "error": last_error or "下载失败"}
+
     # ---------------------------------------------------------------- 查询
     def search(self, query: str, *, start: int = 0, max_results: int = 50) -> dict:
         root = self.raw({"search_query": query, "start": int(start),

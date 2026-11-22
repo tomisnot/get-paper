@@ -76,13 +76,22 @@ CREATE TABLE IF NOT EXISTS marks (
 );
 CREATE INDEX IF NOT EXISTS ix_marks_paper ON marks(paper_id);
 
-CREATE TABLE IF NOT EXISTS paper_html (
-    paper_id   INTEGER PRIMARY KEY REFERENCES papers(id) ON DELETE CASCADE,
-    status     TEXT NOT NULL DEFAULT 'ok',
-    path       TEXT NOT NULL DEFAULT '',
-    detail     TEXT NOT NULL DEFAULT '',
-    fetched_at TEXT NOT NULL
+CREATE TABLE IF NOT EXISTS paper_files (
+    paper_id     INTEGER NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    kind         TEXT    NOT NULL,
+    seq          INTEGER NOT NULL DEFAULT 0,
+    version      TEXT    NOT NULL DEFAULT '',
+    sha256       TEXT    NOT NULL,
+    bytes        INTEGER NOT NULL,
+    mime         TEXT    NOT NULL DEFAULT '',
+    source_url   TEXT    NOT NULL DEFAULT '',
+    origin       TEXT    NOT NULL DEFAULT 'arxiv',
+    fetched_at   TEXT    NOT NULL,
+    operation_id TEXT    NOT NULL DEFAULT '',
+    meta         TEXT    NOT NULL DEFAULT '{}',
+    PRIMARY KEY (paper_id, kind, seq)
 );
+CREATE INDEX IF NOT EXISTS ix_files_sha ON paper_files(sha256);
 
 CREATE TABLE IF NOT EXISTS drafts (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,

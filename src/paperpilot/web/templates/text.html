@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}全文 · {{ paper.arxiv_id }} · PaperPilot{% endblock %}
+{% block content %}
+<div class="pagehead">
+  <h1>{{ (paper.title or paper.arxiv_id) | tex }}</h1>
+  <div class="sub">
+    {{ paper.arxiv_id }} · TXT · 共 {{ total }} 字符 · 当前 {{ offset }}–{{ end }}
+    {% if file.stale %}<span class="badge warn">有新版</span>{% endif %}
+  </div>
+</div>
+
+<div class="actions">
+  <a class="btn ghost" href="/papers/{{ paper.arxiv_id }}">返回论文</a>
+  <a class="btn ghost" href="/papers/{{ paper.arxiv_id }}/file/txt?download=1">下载 TXT</a>
+  {% if offset > 0 %}
+  <a class="btn ghost" href="/papers/{{ paper.arxiv_id }}/text?offset={{ [offset - limit, 0] | max }}&limit={{ limit }}">上一段</a>
+  {% endif %}
+  {% if next_offset is not none %}
+  <a class="btn ghost" href="/papers/{{ paper.arxiv_id }}/text?offset={{ next_offset }}&limit={{ limit }}">下一段</a>
+  {% endif %}
+</div>
+
+<section class="card">
+  <pre class="fulltext">{{ text }}</pre>
+</section>
+{% endblock %}
+{% block foot %}{{ paper.arxiv_id }} · TXT{% endblock %}

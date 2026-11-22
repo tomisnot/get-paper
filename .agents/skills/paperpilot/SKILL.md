@@ -3,7 +3,7 @@ name: paperpilot
 description: >-
   PaperPilot（新架构）操作纪律。当需要抓 arXiv 入库、按兴趣画像排序、读论文摘要写卡、
   把结果写成「草稿」给 Web 看、查引文脉络、抽样打破信息茧房、调画像或配置时读它。
-  含开工前四样、五个工作流、37 个工具的分组与回执读法、写权与作用域、以及十条常见误区。
+  含开工前四样、五个工作流、41 个工具的分组与回执读法、写权与作用域、以及十条常见误区。
 ---
 
 # PaperPilot 操作纪律（AI 面）
@@ -165,7 +165,7 @@ set_config(key="half_life_days", value=45)
 
 **它只报不拦**——但你要把前三项当红灯看。
 
-## 4. 工具表（37 个）
+## 4. 工具表（41 个）
 
 ### 抓取（3）
 | 工具 | 用途 |
@@ -174,13 +174,25 @@ set_config(key="half_life_days", value=45)
 | `fetch_query(queries, days, windows, limit)` | 短语扫（OR） |
 | `fetch_paper(arxiv_id)` | 单篇拉入（幂等） |
 
-### 读（17）
+### 全文（按需，4：1 读 + 3 写）
+| 工具 | 用途 |
+|---|---|
+| `fetch_fulltext(arxiv_id, kinds="pdf,html,txt")` | **用户明确要全文时**才抓；PDF/HTML/TXT 落进本地文件库 |
+| `read_text(arxiv_id, offset?, limit?)` | 按字符窗口读 TXT；没有就说没有，别假装读过 |
+| `attach_file(arxiv_id, filename, kind?)` | 把 `data/inbox/` 里用户自己放的文件挂上来 |
+| `delete_file(arxiv_id, kind, seq?)` | 移除一份全文登记（字节留在内容库） |
+
+> **全文是可选属性，不是入库前置。** 正常流程（搜论文 → 看摘要 → 写卡 → 落稿）
+> 一律不抓全文；只有用户明确说"把全文放进来/精读"，或自己把文件放进
+> `data/inbox/` 时，才用上面这几个。别为了"资料齐全"擅自抓，PDF 很占地方。
+
+### 读（17＋1）
 | 工具 | 用途 |
 |---|---|
 | `read_status()` | 库规模、卡数、收藏、草稿、边、扫描天数 |
 | `query_papers(limit, offset)` | 按发布日倒序列出 |
 | `search_papers(query, limit)` | 库内检索（标题/摘要/编号） |
-| `read_paper(arxiv_id)` | 一篇的全部状态：卡、人的状态、笔记、进过哪些草稿 |
+| `read_paper(arxiv_id)` | 一篇的全部状态：卡、人的状态、笔记、进过哪些草稿、已存全文 |
 | `read_profile(top)` | 三维权重、衰减读数、熵、锚点、信号计数 |
 | `query_drafts(kind)` | 草稿清单＋每页默认 |
 | `read_draft(ident)` | 读一份草稿（带卡与收藏态） |
@@ -198,7 +210,7 @@ set_config(key="half_life_days", value=45)
 `recompute_weights`、`add_anchor`、`remove_anchor`、`write_linear`、`write_network`、
 `rename_draft`、
 `delete_draft`、`set_default_draft`、`sync_citations`、`sync_cited_by`、`set_config`，
-加上上面「抓取」那三个。
+加上上面「抓取」那三个，以及「全文」里的 `fetch_fulltext` / `attach_file` / `delete_file`。
 
 > `skip_paper(skipped=false)` 可以取消「不感兴趣」；标记时记的那条负向信号留在账本里（只追加），
 > 取消不会自动抵消它——要抵消就靠后续真实的 star / download 行为。
@@ -207,7 +219,7 @@ set_config(key="half_life_days", value=45)
 > 实测旧版近一个月零点击，且 `view`/`outbound`/`download` 三个自动埋点已经覆盖了
 > "读没读"这件事。别指望用户去维护已读状态。
 
-合计：17 读 + 20 写 = 37。
+合计：18 读 + 23 写 = 41。
 
 ## 5. 回执与错误
 
