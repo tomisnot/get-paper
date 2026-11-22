@@ -273,11 +273,17 @@ class Repo:
         return " ".join(str(value or "").split()).strip()
 
     def resolve_term(self, term: str) -> str:
-        """alias → canonical；没有登记就原样返回。"""
+        """alias → canonical；没有登记就原样返回。多跳也收敛（防 A→B→C 链）。"""
         text = self._clean_term(term)
-        row = self.conn.execute(
-            "SELECT canonical FROM term_aliases WHERE alias=?", (text,)).fetchone()
-        return row["canonical"] if row else text
+        seen = {text}
+        for _ in range(5):
+            row = self.conn.execute(
+                "SELECT canonical FROM term_aliases WHERE alias=?", (text,)).fetchone()
+            if not row or row["canonical"] in seen:
+                break
+            text = row["canonical"]
+            seen.add(text)
+        return text
 
     def aliases_map(self) -> dict[str, list[str]]:
         rows = self.conn.execute(

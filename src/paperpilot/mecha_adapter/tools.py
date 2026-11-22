@@ -190,7 +190,7 @@ def build_tools(ctx: Context, software, *, policy=None, side: str = "ai") -> Too
             brief["card"] = cards.get(aid)
             brief["starred"] = bool(stars.get(aid))
             entries.append(brief)
-        return {"count": len(entries),
+        return {"count": 1, "entry_count": len(entries),
                 "draft": {"id": draft["id"], "kind": draft["kind"], "title": draft["title"],
                           "revision": draft["revision"], "payload": draft["payload"],
                           "note": draft["note"], "created_at": draft["created_at"],
