@@ -187,7 +187,9 @@ class Repo:
 
     def _files_for(self, paper_id: int, current_version: str) -> list[dict]:
         rows = self.conn.execute(
-            "SELECT * FROM paper_files WHERE paper_id=? ORDER BY kind, seq",
+            "SELECT * FROM paper_files WHERE paper_id=?"
+            " ORDER BY CASE kind WHEN 'pdf' THEN 0 WHEN 'html' THEN 1"
+            " WHEN 'txt' THEN 2 ELSE 3 END, seq",
             (paper_id,)).fetchall()
         return [self._file_dict(row, current_version) for row in rows]
 

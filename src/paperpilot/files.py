@@ -101,9 +101,14 @@ class _TextReader(HTMLParser):
 
 
 def html_to_text(raw: bytes) -> str:
+    """只抽正文 article（arXiv HTML 的页面导航/工具栏不进 txt）。"""
+    source = raw.decode("utf-8", "replace")
+    match = re.search(r"<article\b[^>]*>(.*?)</article>", source, re.S | re.I)
+    if match:
+        source = match.group(1)
     parser = _TextReader()
     try:
-        parser.feed(raw.decode("utf-8", "replace"))
+        parser.feed(source)
     except Exception:                     # 坏 HTML 不该让整次抓取失败
         return ""
     return parser.text()

@@ -361,6 +361,12 @@ def build_commands(ctx: Context, software) -> list[str]:
             if "html" in wanted:
                 url = f"https://arxiv.org/html/{aid}" + (f"v{version}" if version else "")
                 result = client.download(url)
+                if not result["ok"]:          # 主站偶发 TLS 失败，退 export 主机
+                    alt = url.replace("https://arxiv.org/html/",
+                                      "https://export.arxiv.org/html/", 1)
+                    fallback = client.download(alt)
+                    if fallback["ok"]:
+                        result, url = fallback, alt
                 body = result["body"]
                 if result["ok"] and b"<html" in body[:4000].lower():
                     blob = store.put(body)

@@ -29,6 +29,15 @@ def test_html_to_text_and_window():
         "total": 6, "offset": 2, "end": 5, "text": "cde", "next_offset": 5}
 
 
+def test_html_extraction_skips_page_chrome():
+    raw = (b"<html><body><nav>Skip to main content</nav>"
+           b"<article><h1>Title</h1><p>Real body.</p></article></body></html>")
+    text = files_lib.html_to_text(raw)
+    assert text.startswith("Title")
+    assert "Real body" in text
+    assert "Skip to main content" not in text
+
+
 def fake_download(self, url):
     if "/pdf/" in url:
         return {"ok": True, "status": 200, "body": b"%PDF-1.4\n%fake\n",
