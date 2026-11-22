@@ -40,7 +40,7 @@ def test_page_writes_go_through_command_face(ctx, client, paper):
     make_linear(ctx, [aid])
     client.post(f"/papers/{aid}/star", data={"next_url": "/"})
     audited = [event["op"] for event in ctx.repo.events(op_prefix="command.")]
-    assert "command.star_paper" in audited
+    assert "command.set_paper_state" in audited
     assert ctx.repo.paper_view(aid)["reading"]["starred"] is True
 
 
@@ -68,7 +68,7 @@ def test_settings_config_writes_through_gate(ctx, client, stack):
 def test_operation_pages_render(client, stack, paper):
     """操作中心：仪表盘列出最近操作，叶子页摊开这笔操作的事实。"""
     aid = paper("2610.08001")
-    receipt = stack.invoke_human("star_paper", arxiv_id=aid)
+    receipt = stack.invoke_human("set_paper_state", arxiv_id=aid, starred=True)
     assert not receipt["is_error"], receipt
     operation_id = receipt["operation_id"]
     dashboard = client.get("/dashboard")
@@ -76,7 +76,7 @@ def test_operation_pages_render(client, stack, paper):
     assert f"/operations/{operation_id}" in dashboard.text
     detail = client.get(f"/operations/{operation_id}")
     assert detail.status_code == 200
-    assert "command.star_paper" in detail.text
+    assert "command.set_paper_state" in detail.text
 
     written = stack.invoke("write_linear", {
         "title": "操作页", "entries": [{"arxiv_id": aid, "why": "因为"}]}, side="ai")

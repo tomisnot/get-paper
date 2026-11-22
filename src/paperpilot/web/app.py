@@ -363,8 +363,8 @@ def create_app(stack: Stack) -> FastAPI:
         target = inbox / name
         target.write_bytes(await file.read())
         try:
-            msg = run(request=None, name="attach_file",
-                      args={"arxiv_id": arxiv_id, "filename": name})
+            msg = run(request=None, name="paper_file",
+                      args={"action": "attach", "arxiv_id": arxiv_id, "filename": name})
         finally:
             target.unlink(missing_ok=True)
         return redirect(f"/papers/{arxiv_id}", msg)
@@ -408,34 +408,36 @@ def create_app(stack: Stack) -> FastAPI:
     def toggle_star(arxiv_id: str, next_url: str = Form("")):
         current = repo.paper_view(arxiv_id) or {}
         starred = bool((current.get("reading") or {}).get("starred"))
-        msg = run(request=None, name="star_paper",
+        msg = run(request=None, name="set_paper_state",
                   args={"arxiv_id": arxiv_id, "starred": not starred})
         return redirect(next_url or f"/papers/{arxiv_id}", msg)
 
     @app.post("/papers/{arxiv_id}/skip")
     def skip(arxiv_id: str, next_url: str = Form("")):
-        msg = run(request=None, name="skip_paper", args={"arxiv_id": arxiv_id})
+        msg = run(request=None, name="set_paper_state",
+                  args={"arxiv_id": arxiv_id, "skipped": True})
         return redirect(next_url or f"/papers/{arxiv_id}", msg)
 
     @app.post("/drafts/{draft_id}/delete")
     def delete_draft(draft_id: int, expected_revision: int | None = Form(None)):
-        msg = run(request=None, name="delete_draft",
-                  args={"draft_id": draft_id, "expected_revision": expected_revision})
+        msg = run(request=None, name="draft_admin",
+                  args={"action": "delete", "draft_id": draft_id,
+                        "expected_revision": expected_revision})
         return redirect("/settings", msg)
 
     @app.post("/drafts/{draft_id}/rename")
     def rename_draft(draft_id: int, title: str = Form(...),
                      expected_revision: int | None = Form(None)):
-        msg = run(request=None, name="rename_draft",
-                  args={"draft_id": draft_id, "title": title.strip(),
-                        "expected_revision": expected_revision})
+        msg = run(request=None, name="draft_admin",
+                  args={"action": "rename", "draft_id": draft_id,
+                        "title": title.strip(), "expected_revision": expected_revision})
         return redirect("/settings", msg)
 
     @app.post("/settings/default")
     def set_default(kind: str = Form(...), draft_id: str = Form("")):
         value = int(draft_id) if draft_id.strip().isdigit() else 0
-        msg = run(request=None, name="set_default_draft",
-                  args={"kind": kind, "draft_id": value})
+        msg = run(request=None, name="draft_admin",
+                  args={"action": "default", "kind": kind, "draft_id": value})
         return redirect("/settings", msg)
 
     @app.post("/settings/config")
@@ -458,13 +460,13 @@ def create_app(stack: Stack) -> FastAPI:
     @app.post("/profile/anchor")
     def add_anchor_form(dimension: str = Form(...), key: str = Form(...),
                         weight: float = Form(1.0)):
-        msg = run(request=None, name="add_anchor",
+        msg = run(request=None, name="set_anchor",
                   args={"dimension": dimension, "key": key.strip(), "weight": float(weight)})
         return redirect("/profile", msg)
 
     @app.post("/profile/anchor/delete")
     def remove_anchor_form(dimension: str = Form(...), key: str = Form(...)):
-        msg = run(request=None, name="remove_anchor",
+        msg = run(request=None, name="set_anchor",
                   args={"dimension": dimension, "key": key})
         return redirect("/profile", msg)
 

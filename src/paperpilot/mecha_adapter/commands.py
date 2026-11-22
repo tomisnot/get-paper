@@ -75,12 +75,12 @@ def _network_errors(fn):
 
 
 #: 会带"读基"（草稿修订依据）的写命令。
-DRAFT_WRITE_COMMANDS = ("write_linear", "write_network", "rename_draft", "delete_draft")
+DRAFT_WRITE_COMMANDS = ("write_linear", "write_network", "draft_admin")
 
 #: 先做网络请求、再单独提交一个数据库批次的命令。
 #: 它们不套命令级事务：网络等待不能占着数据库事务（框架的同一纪律）。
 NETWORK_COMMANDS = ("fetch_paper", "fetch_papers", "fetch_query", "fetch_fulltext",
-                    "sync_citations", "sync_cited_by")
+                    "sync_citations")
 
 
 def input_basis(name: str, args: dict) -> dict | None:
@@ -157,7 +157,7 @@ def build_commands(ctx: Context, software) -> list[str]:
                         "conflict": {"identity": exc.identity, "expected_revision": exc.expected,
                                      "actual_revision": exc.actual}},
                         error=MechaError(str(exc), kind="revision_conflict",
-                                         hint="read_draft 读取当前修订后再合并修改"))
+                                         hint="drafts(ident=…) 读取当前修订后再合并修改"))
             registered = transactional
         else:
             registered = adapted
@@ -403,7 +403,7 @@ def build_commands(ctx: Context, software) -> list[str]:
             client.close()
         if not stored:
             raise MechaError(f"{aid} 的全文没有抓到", kind="fetch_failed",
-                             hint="检查网络或稍后重试；也可以把文件放进 data/inbox 后 attach_file")
+                             hint="检查网络或稍后重试；也可以把文件放进 data/inbox 后用 paper_file(action='attach')")
         repo.record(op="file.fetched", target=aid, actor=_actor(),
                     after={"statuses": statuses,
                            "files": [{"kind": row["kind"], "bytes": row["bytes"],
@@ -474,21 +474,6 @@ def build_commands(ctx: Context, software) -> list[str]:
         return _ok(arxiv_id=aid, statuses=statuses, files=stored,
                    hint="页面「全文」卡可打开/下载；read_text 读 txt")
 
-    register(define_command(
-        name="attach_file", scope=("library",), side_effect=True,
-        description="把 data/inbox/ 里的本地文件挂到论文上（用户自己放进去的全文）。",
-        parameters=_schema({"arxiv_id": _ID,
-                            "filename": {"type": "string",
-                                         "description": "data/inbox 下的文件名"},
-                            "kind": {"type": "string",
-                                     "description": "pdf/html/txt/image；省略则按后缀猜"}},
-                           ["arxiv_id", "filename"]),
-        output_schema=_out({"arxiv_id": {"type": "string"},
-                               "statuses": {"type": "object"},
-                               "files": {"type": "array"}},
-                              ["arxiv_id", "statuses", "files"]),
-    ), attach_file)
-
     def delete_file(arxiv_id: str, kind: str, seq: int = 0) -> CommandResult:
         aid = base_id(arxiv_id)
         row = repo.file(aid, kind, int(seq))
@@ -500,19 +485,41 @@ def build_commands(ctx: Context, software) -> list[str]:
                     before={"kind": kind, "seq": int(seq), "sha256": row["sha256"]})
         return _ok(arxiv_id=aid, kind=kind, seq=int(seq), removed=True)
 
+    def paper_file(action: str, arxiv_id: str, filename: str = "",
+                   kind: str = "", seq: int = 0) -> CommandResult:
+        """用户自己放进来的全文：attach / delete。抓 arXiv 全文另用 fetch_fulltext。"""
+        action = (action or "").strip().lower()
+        if action == "attach":
+            if not filename:
+                raise MechaError("attach 要 filename", kind="bad_params",
+                                 hint="先把文件放进 data/inbox/，再传文件名")
+            return attach_file(arxiv_id, filename, kind)
+        if action == "delete":
+            if not kind:
+                raise MechaError("delete 要 kind", kind="bad_params",
+                                 hint="kind 用 pdf/html/txt/image")
+            return delete_file(arxiv_id, kind, seq)
+        raise MechaError(f"action 只能是 attach / delete，收到 {action!r}",
+                         kind="bad_params",
+                         hint="抓 arXiv 全文用 fetch_fulltext；本地文件用 attach/delete")
+
     register(define_command(
-        name="delete_file", scope=("library",), side_effect=True,
-        description="移除一份全文登记（字节留在内容库，不删文件）。",
-        parameters=_schema({"arxiv_id": _ID,
+        name="paper_file", scope=("library",), side_effect=True,
+        description="管理用户自己放进来的全文文件：attach（从 data/inbox 挂一个）/ "
+                    "delete（移除登记）。抓 arXiv 全文另用 fetch_fulltext。",
+        parameters=_schema({"action": {"type": "string", "description": "attach / delete"},
+                            "arxiv_id": _ID,
+                            "filename": {"type": "string",
+                                         "description": "attach 用：data/inbox 下的文件名"},
                             "kind": {"type": "string",
-                                     "description": "全文类型：pdf/html/txt/image"},
-                            "seq": {"type": "integer",
-                                    "description": "同类文件的序号，默认 0"}},
-                           ["arxiv_id", "kind"]),
-        output_schema=_out({"arxiv_id": {"type": "string"}, "kind": {"type": "string"},
+                                     "description": "attach：pdf/html/txt/image；delete：要删的类型"},
+                            "seq": {"type": "integer", "description": "delete 用：序号，默认 0"}},
+                           ["action", "arxiv_id"]),
+        output_schema=_out({"arxiv_id": {"type": "string"}, "statuses": {"type": "object"},
+                               "files": {"type": "array"}, "kind": {"type": "string"},
                                "removed": {"type": "boolean"}},
-                              ["arxiv_id", "kind", "removed"]),
-    ), delete_file)
+                              ["arxiv_id"]),
+    ), paper_file)
 
     # ------------------------------------------------------------------ 关键词（同一套标签）
     def _split_terms(text: str) -> list[str]:
@@ -539,6 +546,36 @@ def build_commands(ctx: Context, software) -> list[str]:
                     after={"terms": after, "added": added, "removed": removed})
         return _ok(arxiv_id=aid, terms=after, added=added, removed=removed,
                    count=len(after), hint="关键词是检索/画像的参考特征，不覆盖 arXiv 分类")
+
+    def alias_term(canonical: str, aliases: str) -> CommandResult:
+        """显式声明同义词/别名：把 aliases 合并到 canonical（不自动猜）。"""
+        names = _split_terms(aliases)
+        if not names:
+            raise MechaError("没有要给的同义词", kind="bad_params",
+                             hint="aliases='Rydberg, rydberg atoms'")
+        result = repo.add_term_aliases(canonical, names)
+        if not result["canonical"]:
+            raise MechaError("canonical 不能为空", kind="bad_params",
+                             hint="canonical='里德堡'")
+        repo.record(op="terms.alias", target=result["canonical"], actor=_actor(),
+                    after=result)
+        return _ok(**result,
+                   hint="旧词已并入 canonical；画像要 recompute_weights 才更新")
+
+    register(define_command(
+        name="alias_term", scope=("library",), side_effect=True,
+        description="声明同义词/别名：把 aliases 合并到 canonical。会先搬已有论文关键词，"
+                    "再登记；之后写卡/打标签遇到 alias 自动落到 canonical。",
+        parameters=_schema({"canonical": {"type": "string",
+                                          "description": "保留的规范词，如 里德堡"},
+                            "aliases": {"type": "string",
+                                        "description": "要并进来的别名，逗号分隔"}},
+                           ["canonical", "aliases"]),
+        output_schema=_out({"canonical": {"type": "string"},
+                               "aliases": {"type": "array"},
+                               "moved": {"type": "integer"}},
+                              ["canonical", "aliases", "moved"]),
+    ), alias_term)
 
     register(define_command(
         name="tag_paper", scope=("library",), side_effect=True,
@@ -657,52 +694,45 @@ def build_commands(ctx: Context, software) -> list[str]:
                     before={field: previous["reading"][field]}, role="mutation")
         return _ok(arxiv_id=aid, **{field: value})
 
-    def star_paper(arxiv_id: str, starred: bool = True) -> CommandResult:
-        return _state(arxiv_id, "starred", starred, "star_paper")
+    def set_paper_state(arxiv_id: str, starred: bool | None = None,
+                        read: bool | None = None,
+                        skipped: bool | None = None) -> CommandResult:
+        """一次改一个/多个人的状态。
 
-    def mark_read(arxiv_id: str, read: bool = True) -> CommandResult:
-        return _state(arxiv_id, "read", read, "mark_read")
-
-    def skip_paper(arxiv_id: str, skipped: bool = True) -> CommandResult:
-        """标记 / 取消「不感兴趣」。
-
-        只有**标记**时记一条负向信号；取消只清状态、不补信号——账本只追加，
+        只有 skipped=True 记一条负向信号；取消只清状态、不补信号——账本只追加，
         多出来的「补一条正向」是编数据。要抵消那一下，用 star / download 等真实行为。
         """
-        result = _state(arxiv_id, "skipped", skipped, "skip_paper")
-        if skipped:
-            repo.record(op="signal:uninterested", target=base_id(arxiv_id), actor=_actor(),
-                        after={"weight": settings.signal_weights["uninterested"]})
-        return result
+        aid = base_id(arxiv_id)
+        if starred is None and read is None and skipped is None:
+            raise MechaError("没有要改的状态", kind="bad_params",
+                             hint="至少给 starred / read / skipped 之一")
+        if repo.paper(aid) is None:
+            raise MechaError(f"库里没有 {aid}", kind="not_found", hint="先 fetch_paper")
+        if starred is not None:
+            _state(aid, "starred", starred, "set_paper_state")
+        if read is not None:
+            _state(aid, "read", read, "set_paper_state")
+        if skipped is not None:
+            _state(aid, "skipped", skipped, "set_paper_state")
+            if skipped:
+                repo.record(op="signal:uninterested", target=aid, actor=_actor(),
+                            after={"weight": settings.signal_weights["uninterested"]})
+        state = repo.paper_view(aid)["reading"]
+        return _ok(arxiv_id=aid, **state)
 
     register(define_command(
-        name="star_paper", scope=("library",), side_effect=True,
-        description="收藏 / 取消收藏（收藏也算一个正向信号）。",
-        parameters=_schema({"arxiv_id": _ID, "starred": {"type": "boolean"}},
-                           ["arxiv_id"]),
-        output_schema=_out({"arxiv_id": {"type": "string"}, "starred": {"type": "boolean"}},
-                              ["arxiv_id", "starred"]),
-    ), star_paper)
-
-    register(define_command(
-        name="mark_read", scope=("library",), side_effect=True,
-        description="标记已读 / 未读。",
-        parameters=_schema({"arxiv_id": _ID, "read": {"type": "boolean"}}, ["arxiv_id"]),
-        output_schema=_out({"arxiv_id": {"type": "string"}, "read": {"type": "boolean"}},
-                              ["arxiv_id", "read"]),
-    ), mark_read)
-
-    register(define_command(
-        name="skip_paper", scope=("library",), side_effect=True,
-        description="标记 / 取消「不感兴趣」。标记时同时记一条负向信号；"
-                    "取消只清状态，不补信号。",
+        name="set_paper_state", scope=("library",), side_effect=True,
+        description="改论文的人的状态：收藏 / 已读 / 跳过。给哪个改哪个；"
+                    "skipped=True 才记负向信号，取消只清状态。",
         parameters=_schema({"arxiv_id": _ID,
-                            "skipped": {"type": "boolean",
-                                        "description": "True=标记不感兴趣；False=取消标记"}},
+                            "starred": {"type": "boolean", "description": "收藏 / 取消收藏"},
+                            "read": {"type": "boolean", "description": "已读 / 未读"},
+                            "skipped": {"type": "boolean", "description": "不感兴趣 / 取消"}},
                            ["arxiv_id"]),
-        output_schema=_out({"arxiv_id": {"type": "string"}, "skipped": {"type": "boolean"}},
-                              ["arxiv_id", "skipped"]),
-    ), skip_paper)
+        output_schema=_out({"arxiv_id": {"type": "string"}, "starred": {"type": "boolean"},
+                               "read": {"type": "boolean"}, "skipped": {"type": "boolean"}},
+                              ["arxiv_id", "starred", "read", "skipped"]),
+    ), set_paper_state)
 
     def add_note(arxiv_id: str, content: str) -> CommandResult:
         aid = base_id(arxiv_id)
@@ -749,17 +779,7 @@ def build_commands(ctx: Context, software) -> list[str]:
                     after={"dimension": dimension, "key": key, "weight": float(weight)})
         return _ok(dimension=dimension, key=key, weight=float(weight))
 
-    register(define_command(
-        name="add_anchor", scope=("profile",), side_effect=True,
-        description="钉一个人工权重（不衰减、不参与重算）。",
-        parameters=_schema({"dimension": {"type": "string",
-                                         "description": "category / term / author"},
-                            "key": {"type": "string"}, "weight": {"type": "number"}},
-                           ["dimension", "key"]),
-        output_schema=_out({"dimension": {"type": "string"}, "key": {"type": "string"},
-                               "weight": {"type": "number"}},
-                              ["dimension", "key", "weight"]),
-    ), add_anchor)
+
 
     def remove_anchor(dimension: str, key: str) -> CommandResult:
         old = repo.conn.execute("SELECT w,source FROM profile_weights WHERE kind=? AND key=?",
@@ -770,15 +790,26 @@ def build_commands(ctx: Context, software) -> list[str]:
                     after={"dimension": dimension, "key": key, "removed": removed})
         return _ok(dimension=dimension, key=key, removed=removed)
 
+    def set_anchor(dimension: str, key: str,
+                   weight: float | None = None) -> CommandResult:
+        """weight 省略/None = 删除锚点；给数字 = 钉住/更新。"""
+        if weight is None:
+            return remove_anchor(dimension, key)
+        return add_anchor(dimension, key, weight)
+
     register(define_command(
-        name="remove_anchor", scope=("profile",), side_effect=True,
-        description="删掉一个人工权重。",
-        parameters=_schema({"dimension": {"type": "string"}, "key": {"type": "string"}},
+        name="set_anchor", scope=("profile",), side_effect=True,
+        description="钉住/更新人工权重（不衰减、不参与重算）；weight 省略即删除。",
+        parameters=_schema({"dimension": {"type": "string",
+                                          "description": "category / term / author"},
+                            "key": {"type": "string"},
+                            "weight": {"type": "number",
+                                       "description": "省略=删除；给数字=钉住/更新"}},
                            ["dimension", "key"]),
         output_schema=_out({"dimension": {"type": "string"}, "key": {"type": "string"},
-                               "removed": {"type": "boolean"}},
-                              ["dimension", "key", "removed"]),
-    ), remove_anchor)
+                               "weight": {"type": "number"}, "removed": {"type": "boolean"}},
+                              ["dimension", "key"]),
+    ), set_anchor)
 
     # ------------------------------------------------------------------ 草稿
     #
@@ -814,7 +845,7 @@ def build_commands(ctx: Context, software) -> list[str]:
         if found is not None and found["kind"] != kind:
             raise MechaError(f"「{found['title']}」是 {found['kind']} 草稿，不能写成 {kind}",
                              kind="bad_params",
-                             hint="换个 title，或先 rename_draft 腾出这个名字")
+                             hint="换个 title，或先 draft_admin(action='rename') 腾出这个名字")
         existing = (found["payload"] or {}) if (mode == "merge" and found) else None
         ident = ident or (int(found["id"]) if found else 0)
         merged = (draft_lib.apply_merge(kind, existing, incoming, remove)
@@ -823,7 +854,7 @@ def build_commands(ctx: Context, software) -> list[str]:
             clean = draft_lib.normalize(kind, merged, repo)
         except draft_lib.DraftError as exc:
             hint = ("merge 时只发新增/改动的；要删必须写进 remove（没提到≠删掉）"
-                    if mode == "merge" else "先 read_draft 看已有形状，按回执改")
+                    if mode == "merge" else "先 drafts(ident=…) 看已有形状，按回执改")
             raise MechaError(str(exc), kind="bad_draft", hint=hint) from exc
         checks = draft_lib.checkup(repo, kind, clean,
                                    recent_days=settings.recent_draft_days,
@@ -915,50 +946,78 @@ def build_commands(ctx: Context, software) -> list[str]:
                               ["draft_id", "kind", "title", "mode", "checkup"]),
     ), write_network)
 
-    def rename_draft(draft_id: int, title: str, expected_revision: int | None = None) -> CommandResult:
-        previous = repo.draft(int(draft_id))
-        try:
-            renamed = repo.rename_draft(int(draft_id), title.strip(), expected_revision=expected_revision)
-        except RevisionConflict:
-            raise
-        except ValueError as exc:
-            raise MechaError(str(exc), kind="bad_params") from exc
-        if not renamed:
-            raise MechaError("改名失败：可能已有同名草稿", kind="bad_params",
-                             hint="先 query_drafts 看现有名字")
-        repo.record(op="rename_draft", actor=_actor(),
-                    before={"title": previous["title"], "revision": previous["revision"]},
-                    after={"id": int(draft_id), "title": title,
-                           "revision": repo.draft(int(draft_id))["revision"]})
-        return _ok(draft_id=int(draft_id), title=title.strip(), revision=repo.draft(int(draft_id))["revision"])
+    def draft_admin(action: str, draft_id: int | None = None, title: str = "",
+                    expected_revision: int | None = None, kind: str = "") -> CommandResult:
+        """草稿管理：rename / delete / default。"""
+        action = (action or "").strip().lower()
+        if action == "rename":
+            if draft_id is None or not (title or "").strip():
+                raise MechaError("rename 要 draft_id 和 title", kind="bad_params",
+                                 hint="先 drafts(ident=…) 看当前修订")
+            previous = repo.draft(int(draft_id))
+            if previous is None:
+                raise MechaError(f"没有草稿 {draft_id}", kind="not_found")
+            try:
+                renamed = repo.rename_draft(int(draft_id), title.strip(),
+                                            expected_revision=expected_revision)
+            except RevisionConflict:
+                raise
+            except ValueError as exc:
+                raise MechaError(str(exc), kind="bad_params") from exc
+            if not renamed:
+                raise MechaError("改名失败：可能已有同名草稿", kind="bad_params",
+                                 hint="先 drafts() 看现有名字")
+            repo.record(op="rename_draft", actor=_actor(),
+                        before={"title": previous["title"], "revision": previous["revision"]},
+                        after={"id": int(draft_id), "title": title,
+                               "revision": repo.draft(int(draft_id))["revision"]})
+            return _ok(action="rename", draft_id=int(draft_id), title=title.strip(),
+                       revision=repo.draft(int(draft_id))["revision"])
+        if action == "delete":
+            if draft_id is None:
+                raise MechaError("delete 要 draft_id", kind="bad_params")
+            previous = repo.draft(int(draft_id))
+            if previous is None:
+                raise MechaError(f"没有草稿 {draft_id}", kind="not_found")
+            removed = repo.delete_draft(int(draft_id), expected_revision=expected_revision)
+            repo.record(op="delete_draft", actor=_actor(), before=previous,
+                        after={"id": int(draft_id), "removed": removed})
+            return _ok(action="delete", draft_id=int(draft_id), removed=removed)
+        if action == "default":
+            if kind not in ("linear", "network"):
+                raise MechaError(f"kind 只能是 linear / network，收到 {kind!r}",
+                                 kind="bad_params")
+            setting_key = f"page.{kind}.default"
+            previous = repo.setting(setting_key)
+            target = int(draft_id or 0)
+            repo.set_setting(setting_key, str(target) if target else "")
+            repo.record(op="set_default_draft", actor=_actor(),
+                        before={"kind": kind, "draft_id": int(previous or 0)},
+                        after={"kind": kind, "draft_id": target})
+            return _ok(action="default", kind=kind, draft_id=target)
+        raise MechaError(f"action 只能是 rename / delete / default，收到 {action!r}",
+                         kind="bad_params",
+                         hint="rename 要 draft_id+title；delete 要 draft_id；default 要 kind")
 
     register(define_command(
-        name="rename_draft", scope=("drafts",), side_effect=True,
-        description="给草稿改名。",
-        parameters=_schema({"draft_id": {"type": "integer"}, "title": {"type": "string"},
-                            "expected_revision": {"type": "integer", "description": "读取所得修订"}},
-                           ["draft_id", "title"]),
-        output_schema=_out({"draft_id": {"type": "integer"}, "title": {"type": "string"}},
-                              ["draft_id", "title"]),
-    ), rename_draft)
-
-    def delete_draft(draft_id: int, expected_revision: int | None = None) -> CommandResult:
-        previous = repo.draft(int(draft_id))
-        removed = repo.delete_draft(int(draft_id), expected_revision=expected_revision)
-        repo.record(op="delete_draft", actor=_actor(),
-                    before=previous,
-                    after={"id": int(draft_id), "removed": removed})
-        return _ok(draft_id=int(draft_id), removed=removed)
-
-    register(define_command(
-        name="delete_draft", scope=("drafts",), side_effect=True,
-        description="删除草稿。",
-        parameters=_schema({"draft_id": {"type": "integer"},
-                            "expected_revision": {"type": "integer", "description": "读取所得修订"}}, ["draft_id"]),
-        output_schema=_out({"draft_id": {"type": "integer"},
-                               "removed": {"type": "boolean"}},
-                              ["draft_id", "removed"]),
-    ), delete_draft)
+        name="draft_admin", scope=("drafts",), side_effect=True,
+        description="草稿管理：rename（改名，要 draft_id+title）、delete（删除，要 draft_id）、"
+                    "default（设某页默认，要 kind）。",
+        parameters=_schema({"action": {"type": "string",
+                                       "description": "rename / delete / default"},
+                            "draft_id": {"type": "integer", "description": "草稿 id"},
+                            "title": {"type": "string", "description": "rename 的新名字"},
+                            "expected_revision": {"type": "integer",
+                                                  "description": "读取所得修订（防覆盖）"},
+                            "kind": {"type": "string",
+                                     "description": "default 用：linear / network"}},
+                           ["action"]),
+        output_schema=_out({"action": {"type": "string"},
+                               "draft_id": {"type": "integer"}, "title": {"type": "string"},
+                               "revision": {"type": "integer"}, "removed": {"type": "boolean"},
+                               "kind": {"type": "string"}},
+                              ["draft_id"]),
+    ), draft_admin)
 
     # ------------------------------------------------------------------ 引文
     def _sync(arxiv_id: str, limit: int, *, incoming: bool) -> CommandResult:
@@ -976,57 +1035,38 @@ def build_commands(ctx: Context, software) -> list[str]:
         with software.history.transaction():
             stats = (repo.merge_incoming(aid, rows) if incoming
                      else repo.replace_edges(aid, rows))
-            repo.record(op="sync_cited_by" if incoming else "sync_citations",
-                        target=aid, actor=_actor(), after={**stats, "fetched": len(rows),
-                            "requested_limit": int(limit), "commit_policy": "fetched_batch_atomic"})
+            repo.record(op="sync_citations", target=aid, actor=_actor(),
+                        after={**stats, "direction": "in" if incoming else "out",
+                               "fetched": len(rows), "requested_limit": int(limit),
+                               "commit_policy": "fetched_batch_atomic"})
         return _ok(**stats)
 
-    def sync_citations(arxiv_id: str, limit: int = 40) -> CommandResult:
-        return _sync(arxiv_id, limit, incoming=False)
-
-    def sync_cited_by(arxiv_id: str, limit: int = 40) -> CommandResult:
-        return _sync(arxiv_id, limit, incoming=True)
+    def sync_citations(arxiv_id: str, direction: str = "out",
+                       limit: int = 40) -> CommandResult:
+        direction = (direction or "out").strip().lower()
+        if direction in ("out", "references", "cites"):
+            incoming = False
+        elif direction in ("in", "citations", "cited_by"):
+            incoming = True
+        else:
+            raise MechaError(f"direction 只能是 out / in，收到 {direction!r}",
+                             kind="bad_params",
+                             hint="out=参考文献；in=谁引用了它")
+        return _sync(arxiv_id, limit, incoming=incoming)
 
     register(define_command(
         name="sync_citations", scope=("citations",), side_effect=True,
-        description="把这一篇的参考文献拉进图（幂等，重跑覆盖它自己的边）。",
-        parameters=_schema({"arxiv_id": _ID, "limit": {"type": "integer"}}, ["arxiv_id"]),
-        output_schema=_out({"src": {"type": "string"}, "kind": {"type": "string"},
-                               "removed": {"type": "integer"}, "added": {"type": "integer"}},
-                              ["src", "kind", "added"]),
-    ), sync_citations)
-
-    register(define_command(
-        name="sync_cited_by", scope=("citations",), side_effect=True,
-        description="把「谁引用了这一篇」拉进图（增量，不删引用者自己的边）。",
-        parameters=_schema({"arxiv_id": _ID, "limit": {"type": "integer"}}, ["arxiv_id"]),
-        output_schema=_out({"dst": {"type": "string"}, "kind": {"type": "string"},
+        description="同步引文边：direction=out 拉参考文献（幂等覆盖），in 拉引用它的论文（增量）。",
+        parameters=_schema({"arxiv_id": _ID,
+                            "direction": {"type": "string", "default": "out",
+                                          "description": "out=参考文献 / in=被引用"},
+                            "limit": {"type": "integer", "description": "最多拉几条"}},
+                           ["arxiv_id"]),
+        output_schema=_out({"src": {"type": "string"}, "dst": {"type": "string"},
+                               "kind": {"type": "string"}, "removed": {"type": "integer"},
                                "added": {"type": "integer"}},
-                              ["dst", "kind", "added"]),
-    ), sync_cited_by)
-
-    # ------------------------------------------------------------------ 页面偏好
-    def set_default_draft(kind: str, draft_id: int = 0) -> CommandResult:
-        if kind not in ("linear", "network"):
-            raise MechaError(f"kind 只能是 linear / network，收到 {kind!r}",
-                             kind="bad_params")
-        setting_key = f"page.{kind}.default"
-        previous = repo.setting(setting_key)
-        repo.set_setting(setting_key, str(int(draft_id)) if int(draft_id) else "")
-        repo.record(op="set_default_draft", actor=_actor(),
-                    before={"kind": kind, "draft_id": int(previous or 0)},
-                    after={"kind": kind, "draft_id": int(draft_id)})
-        return _ok(kind=kind, draft_id=int(draft_id))
-
-    register(define_command(
-        name="set_default_draft", scope=("drafts",), side_effect=True,
-        description="指定某个展示页默认显示哪一份草稿（0 = 自动取最近一份）。",
-        parameters=_schema({"kind": {"type": "string", "description": "linear / network"},
-                            "draft_id": {"type": "integer"}},
-                           ["kind"]),
-        output_schema=_out({"kind": {"type": "string"}, "draft_id": {"type": "integer"}},
-                              ["kind", "draft_id"]),
-    ), set_default_draft)
+                              ["kind", "added"]),
+    ), sync_citations)
 
     # ------------------------------------------------------------------ 配置
     def set_config(key: str, value: float, channel=None) -> CommandResult:

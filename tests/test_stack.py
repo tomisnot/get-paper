@@ -30,7 +30,7 @@ def test_every_command_is_projected_as_a_tool(stack):
     surface = set(names(stack))
     missing = [name for name in stack.command_names if name not in surface]
     assert not missing, f"这些命令没投影成工具：{missing}"
-    assert {"read_paper", "read_profile", "query_papers"} <= surface
+    assert {"read_paper", "read_profile", "find_papers"} <= surface
 
 
 def test_every_schema_has_description_and_parameters(stack):
@@ -119,15 +119,15 @@ def test_cap_reports_bytes_when_over_budget():
 
 def test_write_tool_goes_through_gate_and_leaves_operation_id(stack, paper):
     aid = paper("2610.01001")
-    result = stack.tools.execute("star_paper", {"arxiv_id": aid})
+    result = stack.tools.execute("set_paper_state", {"arxiv_id": aid, "starred": True})
     assert result["is_error"] is False, result
     assert result["value"]["starred"] is True
     assert stack.repo.paper_view(aid)["reading"]["starred"] is True
 
     audits = [event for event in stack.repo.events(op_prefix="command.")
               if event["target"] == "" or True]
-    assert any(event["op"] == "command.star_paper" for event in audits)
-    writes = [event for event in stack.repo.events(op_prefix="star_paper")]
+    assert any(event["op"] == "command.set_paper_state" for event in audits)
+    writes = [event for event in stack.repo.events(op_prefix="set_paper_state")]
     assert writes and writes[0]["operation_id"]
 
 
@@ -232,7 +232,7 @@ def test_scope_denied_hides_tool_from_projection(ctx, tmp_path):
     limited = build_scope_policy(allow=("library", "fetch"))
     tools = build_tools(ctx, strict.software, policy=limited, side="ai")
     surface = {schema["name"] for schema in tools.schemas()}
-    assert "star_paper" in surface          # library 已授予
+    assert "set_paper_state" in surface     # library 已授予
     assert "set_config" not in surface      # config 未授予 → 不投影
     assert "write_network" not in surface    # drafts 未授予 → 不投影
 
@@ -241,7 +241,7 @@ def test_authority_blocks_human_write_when_ai_owns(stack, paper):
     """写权检查在**副作用之前**：拒绝时数据库不能变。"""
     aid = paper("2610.01003")
     stack.authority.switch_mode(Mode.AI, side="human")
-    result = stack.invoke_human("star_paper", arxiv_id=aid, starred=True)
+    result = stack.invoke_human("set_paper_state", arxiv_id=aid, starred=True)
     assert result["is_error"] is True
     assert stack.repo.paper_view(aid)["reading"]["starred"] is False
 
@@ -249,7 +249,7 @@ def test_authority_blocks_human_write_when_ai_owns(stack, paper):
 def test_read_tool_turns_none_into_default(stack, paper):
     """只读工具同样要扛住"省略参数 → None"（MCP 签名是合成的，没有 Python 默认值）。"""
     paper("2610.02001")
-    result = stack.tools.execute("query_papers", {"limit": None, "offset": None})
+    result = stack.tools.execute("find_papers", {"limit": None, "offset": None})
     assert result["is_error"] is False, result
     assert result["value"]["papers"]
     assert result["value"]["total"] >= 1
@@ -383,15 +383,15 @@ def test_read_tools_report_stale_profile_without_rebuilding(stack, paper):
     assert stack.tools.execute("read_profile", {})["value"]["profile"]["stale"] is False
 
 
-def test_skip_paper_can_be_undone(stack, paper):
-    """skip_paper 可以取消；取消只清状态，不再补一条信号。"""
+def test_set_paper_state_can_undo_skip(stack, paper):
+    """set_paper_state 可以取消跳过；取消只清状态，不再补一条信号。"""
     aid = paper("2610.04001")
-    first = stack.invoke("skip_paper", {"arxiv_id": aid}, side="ai")
+    first = stack.invoke("set_paper_state", {"arxiv_id": aid, "skipped": True}, side="ai")
     assert not first["is_error"], first
     assert first["value"]["skipped"] is True
     assert stack.repo.paper_view(aid)["reading"]["skipped"] is True
     before = len(stack.repo.events(op_prefix="signal:uninterested"))
-    second = stack.invoke("skip_paper", {"arxiv_id": aid, "skipped": False}, side="ai")
+    second = stack.invoke("set_paper_state", {"arxiv_id": aid, "skipped": False}, side="ai")
     assert not second["is_error"], second
     assert second["value"]["skipped"] is False
     assert stack.repo.paper_view(aid)["reading"]["skipped"] is False

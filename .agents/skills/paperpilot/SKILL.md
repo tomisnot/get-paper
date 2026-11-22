@@ -3,7 +3,7 @@ name: paperpilot
 description: >-
   PaperPilot（新架构）操作纪律。当需要抓 arXiv 入库、按兴趣画像排序、读论文摘要写卡、
   把结果写成「草稿」给 Web 看、查引文脉络、抽样打破信息茧房、调画像或配置时读它。
-  含开工前四样、五个工作流、43 个工具的分组与回执读法、写权与作用域、以及十条常见误区。
+  含开工前四样、五个工作流、33 个工具的分组与回执读法、写权与作用域、以及十条常见误区。
 ---
 
 # PaperPilot 操作纪律（AI 面）
@@ -30,7 +30,7 @@ description: >-
 |---|---|
 | `read_status` | 库里多少篇、多少有卡、几条边、扫过几天 |
 | `read_profile` | 画像三维 top —— 你的"兴趣"从哪来，排序靠它 |
-| `query_drafts` | 已经有哪些草稿、每页默认是哪份（别重复端同一批） |
+| `drafts()` | 已经有哪些草稿、每页默认是哪份（别重复端同一批） |
 | `scanned_days` | 哪些自然日扫过了 —— 补缺口时不要重复扫 |
 
 这四样没有副作用，随时可调。
@@ -73,10 +73,10 @@ write_linear(title="1019-1024", entries=[{"arxiv_id": "…", "why": "…"}])
 ### W3 出网络稿（"这篇的后续工作 / 这个方向的谱系"）
 
 ```
-sync_citations(arxiv_id=…, limit=40)     # 它引了谁
-sync_cited_by(arxiv_id=…, limit=40)      # 谁引了它
-read_references / read_citations         # 读边（标出哪些在库里）
-related_papers / upstream_clusters       # 共引相似 / 领域源头
+sync_citations(arxiv_id=…, direction="out", limit=40)  # out=它引了谁；in=谁引了它
+citation_graph(arxiv_id=…, direction="out")            # 读边（标出哪些在库里）
+citation_graph(arxiv_id=…, related=True)               # 共引相似
+upstream_clusters                                    # 领域源头
 write_network(title="…", nodes=[…], edges=[…])   # 可以分批发
 ```
 
@@ -112,8 +112,8 @@ sample(n=10, mode="focused")              # 画像分类之内
 record_signal(arxiv_id=…, signal="view|download|star|read|outbound|skip|uninterested",
               source="declared")           # measured=面板实测，declared=你代用户声明
 recompute_weights()                        # 从信号账本全量重建（锚点不动）
-add_anchor(dimension="category|term|author", key="quant-ph", weight=1.0)
-remove_anchor(dimension=…, key=…)
+set_anchor(dimension="category|term|author", key="quant-ph", weight=1.0)
+set_anchor(dimension=…, key=…)            # weight 省略 = 删除锚点
 set_config(key="half_life_days", value=45)
 ```
 
@@ -151,7 +151,7 @@ set_config(key="half_life_days", value=45)
 - **删除必须显式** `remove=["…"]`——"这次没写"≠"删掉"；
 - 整份重来才用 `mode="replace"`；
 - 省略 `draft_id` 时按 `title` 找同名草稿。
-- `read_draft` 会回 `revision`；写/改名/删除时可以带 `expected_revision`。依据过期会被拒（`revision_conflict`），**不会静默覆盖**别人已提交的改动——先重读再改。
+- `drafts(ident=…)` 会回 `revision`；`write_linear` / `write_network` / `draft_admin` 可以带 `expected_revision`。依据过期会被拒（`revision_conflict`），**不会静默覆盖**别人已提交的改动——先重读再改。
 
 所以**不要攒**：评完一批就发一批，中途断了只丢一批，不会整份失败。
 
@@ -166,72 +166,63 @@ set_config(key="half_life_days", value=45)
 
 **它只报不拦**——但你要把前三项当红灯看。
 
-## 4. 工具表（43 个）
+## 4. 工具表（33 个）
 
-### 抓取（3）
+### 抓取（4）
 | 工具 | 用途 |
 |---|---|
 | `fetch_papers(days, windows, regions)` | 分类 × 日历全域扫，落账 |
 | `fetch_query(queries, days, windows, limit)` | 短语扫（OR） |
 | `fetch_paper(arxiv_id)` | 单篇拉入（幂等） |
-
-### 全文（按需，4：1 读 + 3 写）
-| 工具 | 用途 |
-|---|---|
 | `fetch_fulltext(arxiv_id, kinds="pdf,html,txt")` | **用户明确要全文时**才抓；PDF/HTML/TXT 落进本地文件库 |
-| `read_text(arxiv_id, offset?, limit?)` | 按字符窗口读 TXT；没有就说没有，别假装读过 |
-| `attach_file(arxiv_id, filename, kind?)` | 把 `data/inbox/` 里用户自己放的文件挂上来 |
-| `delete_file(arxiv_id, kind, seq?)` | 移除一份全文登记（字节留在内容库） |
 
 > **全文是可选属性，不是入库前置。** 正常流程（搜论文 → 看摘要 → 写卡 → 落稿）
 > 一律不抓全文；只有用户明确说"把全文放进来/精读"，或自己把文件放进
-> `data/inbox/` 时，才用上面这几个。别为了"资料齐全"擅自抓，PDF 很占地方。
+> `data/inbox/` 时，才用 `fetch_fulltext` / `paper_file`。别为了"资料齐全"擅自抓，PDF 很占地方。
 
-### 读（19）
+### 读（15）
 | 工具 | 用途 |
 |---|---|
 | `read_status()` | 库规模、卡数、收藏、草稿、边、扫描天数 |
-| `query_papers(limit, offset, term)` | 按发布日倒序列出；给 `term` 就只看带这个词的 |
-| `search_papers(query, limit)` | 库内检索（标题/摘要/编号/关键词） |
-| `query_terms(q, limit)` | 已有词 + 篇数；打标签前先查，别造同义词 |
+| `find_papers(query?, term?, limit, offset)` | 找论文：query 搜标题/摘要/编号/关键词/**卡的五段**；term 只看带这个词的；都不给就按发布日列 |
+| `query_terms(q, limit)` | 已有词、篇数、别名；打标签前先查 |
 | `read_paper(arxiv_id)` | 一篇的全部状态：卡、人的状态、笔记、草稿、全文、关键词 |
 | `read_profile(top)` | 三维权重、衰减读数、熵、锚点、信号计数 |
-| `query_drafts(kind)` | 草稿清单＋每页默认 |
-| `read_draft(ident)` | 读一份草稿（带卡与收藏态） |
+| `drafts(ident?, kind?)` | 给 ident 读一份（带卡与收藏态）；不给就列清单＋每页默认 |
 | `score_papers(arxiv_ids, days, limit)` | 按画像排序（0~1 + 为什么） |
 | `sample(n, days, mode, exclude_recent_drafts)` | 抽样，不是排序 |
 | `scanned_days()` | 扫过的自然日 |
-| `read_references / read_citations` | 它引了谁 / 谁引了它 |
-| `related_papers / upstream_clusters` | 共引相似 / 领域源头 |
+| `citation_graph(arxiv_id, direction, related, limit)` | out=它引了谁 / in=谁引了它 / related=共引相似 |
+| `upstream_clusters()` | 领域思想源头（库里反复引的文献） |
 | `read_activity(limit, op, actor)` | 事件流（仪表盘同源） |
 | `read_config()` | 当前配置＋可写键＋信号权重 |
 | `read_write_authority()` | 当前写权：此刻谁能写、要不要人开闸（被拒后先查它，别盲撞） |
+| `read_text(arxiv_id, offset?, limit?)` | 按字符窗口读 TXT；没有就说没有，别假装读过 |
 
-### 写（24，含抓取与全文）
-`write_card`、`tag_paper`、`record_signal`、`star_paper`、`mark_read`、`skip_paper`、`add_note`、
-`recompute_weights`、`add_anchor`、`remove_anchor`、`write_linear`、`write_network`、
-`rename_draft`、
-`delete_draft`、`set_default_draft`、`sync_citations`、`sync_cited_by`、`set_config`，
-加上上面「抓取」那三个，以及「全文」里的 `fetch_fulltext` / `attach_file` / `delete_file`。
+### 写（18，含抓取与全文）
+上面「抓取」四个，加上：
+`paper_file(action="attach|delete")`、`tag_paper`、`alias_term`、`write_card`、
+`set_paper_state(starred/read/skipped)`、`add_note`、`record_signal`、
+`recompute_weights`、`set_anchor`、`write_linear`、`write_network`、
+`draft_admin(action="rename|delete|default")`、`sync_citations(direction="out|in")`、`set_config`。
 
-> `terms` 是**论文级**关键词，`source` 只记来源（card/tag），不做项目隔离；同义词先不自动合并——
-> 打之前用 `query_terms` 看看已有词。加词/删词会让画像变 stale，要排序前先 `recompute_weights`。
+> `set_paper_state` 一次改一个/多个状态：收藏 / 已读 / 跳过；`skipped=True` 才记负向信号，
+> 取消只清状态（要抵消就靠后续真实的 star / download 行为）。
 >
-> `skip_paper(skipped=false)` 可以取消「不感兴趣」；标记时记的那条负向信号留在账本里（只追加），
-> 取消不会自动抵消它——要抵消就靠后续真实的 star / download 行为。
+> `terms` 是**论文级**关键词，`source` 只记来源（card/tag），不做项目隔离。同义词用
+> `alias_term(canonical, aliases)` 显式合并；**不自动猜**。打之前先 `query_terms` 看已有词。
+> 加词/删词会让画像变 stale，要排序前先 `recompute_weights`。
 >
-> `mark_read` 还在（AI 可以标已读），但**面板上已经没有这个按钮**：
-> 实测旧版近一个月零点击，且 `view`/`outbound`/`download` 三个自动埋点已经覆盖了
-> "读没读"这件事。别指望用户去维护已读状态。
+> `paper_file` 只管用户自己放进来的文件（`data/inbox/`）；抓 arXiv 全文是 `fetch_fulltext`。
+> `draft_admin` 管改名/删除/设默认；写内容仍是 `write_linear` / `write_network`。
 
-合计：19 读 + 24 写 = 43。
-
+合计：15 读 + 18 写 = 33。
 ## 5. 回执与错误
 
 - **成功**：直接是 JSON 对象（`{"papers": …, "count": …}`）。
 - **长列表会被截断，但一定说出来**：被截的键旁边有 `_<键>_truncated{kept,total,where}`。
   看到它就说明"还有更多"，按 `where` 指的路走（续读 / 缩参数 / 去面板）。
-- **能续读的会给 `next_offset`**（如 `query_papers`）；拿它当 `offset` 再调一次即可，零重叠零空洞。
+- **能续读的会给 `next_offset`**（如 `find_papers`）；拿它当 `offset` 再调一次即可，零重叠零空洞。
 - **写回执末尾常有 `hint`**：那是"下一步该调什么"，照着做比自己想快。
 - **画像读数带 `profile_stale` / `new_signals`**（`read_profile` 的 `profile` 里也有 `stale` / `new_signals`）：为真说明有反馈还没算进画像。
 - **失败**：`{"ok": false, "error": {"message", "info": {"kind", "hint", "suggest"}}}`，

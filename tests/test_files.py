@@ -95,17 +95,20 @@ def test_attach_from_inbox_and_delete(stack, ctx, paper):
     inbox.mkdir(parents=True, exist_ok=True)
     (inbox / "note.txt").write_text("本地全文 hello", encoding="utf-8")
 
-    result = stack.invoke("attach_file", {"arxiv_id": aid, "filename": "note.txt"}, side="ai")
+    result = stack.invoke("paper_file", {"action": "attach", "arxiv_id": aid,
+                                         "filename": "note.txt"}, side="ai")
     assert not result["is_error"], result
     assert stack.repo.file(aid, "txt")["bytes"] > 0
     read = stack.tools.execute("read_text", {"arxiv_id": aid})
     assert "本地全文" in read["value"]["text"]
 
-    bad = stack.invoke("attach_file", {"arxiv_id": aid, "filename": "../escape.txt"}, side="ai")
+    bad = stack.invoke("paper_file", {"action": "attach", "arxiv_id": aid,
+                                       "filename": "../escape.txt"}, side="ai")
     assert bad["is_error"]
     assert bad["error"]["info"]["kind"] == "bad_path"
 
-    removed = stack.invoke("delete_file", {"arxiv_id": aid, "kind": "txt"}, side="ai")
+    removed = stack.invoke("paper_file", {"action": "delete", "arxiv_id": aid,
+                                           "kind": "txt"}, side="ai")
     assert not removed["is_error"], removed
     assert stack.repo.file(aid, "txt") is None
 

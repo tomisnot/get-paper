@@ -7,7 +7,7 @@
 2. **分页续读给明确入口**：能续的（按 offset 的查询）在回执里回 `next_offset`；
    不能续的就指到 Web 面板或缩小参数。
 
-为什么需要它：一次 `read_activity(limit=500)` 或 `query_papers(limit=200)` 能把上下文
+为什么需要它：一次 `read_activity(limit=500)` 或 `find_papers(limit=200)` 能把上下文
 直接烧掉一半，而模型真正需要的往往只是"前十行 + 有多长"。
 """
 

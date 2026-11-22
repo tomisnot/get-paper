@@ -102,6 +102,13 @@ CREATE TABLE IF NOT EXISTS paper_terms (
 );
 CREATE INDEX IF NOT EXISTS ix_terms_term ON paper_terms(term);
 
+CREATE TABLE IF NOT EXISTS term_aliases (
+    alias     TEXT PRIMARY KEY,
+    canonical TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_alias_canonical ON term_aliases(canonical);
+
 CREATE TABLE IF NOT EXISTS drafts (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     kind       TEXT NOT NULL CHECK (kind IN ('linear', 'network')),

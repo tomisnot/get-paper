@@ -43,7 +43,7 @@ INSTRUCTIONS = (
     "- 没有「日报/推荐流」这种预设流程——想要什么就说。\n"
     "## 常见下一步\n"
     "- 库里没货：fetch_papers 或 fetch_query；换口味：sample(mode='far')。\n"
-    "- 想追脉络：sync_citations / sync_cited_by 之后 read_references / related_papers / "
+    "- 想追脉络：sync_citations(arxiv_id, direction) 之后 citation_graph / "
     "upstream_clusters。\n"
     "- 工具报 unknown_key / bad_config_value：先 read_config 看可写键。"
 )
@@ -92,44 +92,37 @@ def build_tools(ctx: Context, software, *, policy=None, side: str = "ai") -> Too
         return view
 
     # ------------------------------------------------------------------ 读
-    def _query(limit: int = 20, offset: int = 0, term: str = "") -> dict:
-        # 页大小就锁在体积闸的 KEEP 上：这样 `next_offset` 与真正返回的条数**永远一致**，
-        # 不会出现"我回了 20 条却让你从 100 续读"的错位。
+    def _find(query: str = "", term: str = "", limit: int = 20, offset: int = 0) -> dict:
+        # 页大小就锁在体积闸的 KEEP 上：这样 `next_offset` 与真正返回的条数**永远一致**。
         limit = max(1, min(KEEP, int(limit)))
         offset = max(0, int(offset))
+        query = (query or "").strip()
         term = (term or "").strip()
-        rows = repo.list_papers(limit=limit, offset=offset, term=term)
-        total = repo.count_papers(term=term)
+        if query:
+            rows = repo.search(query, term=term, limit=limit)
+            total = len(rows)            # 检索是 LIKE 窗口，不做深分页
+        else:
+            rows = repo.list_papers(limit=limit, offset=offset, term=term)
+            total = repo.count_papers(term=term)
         terms = repo.terms_map([p["arxiv_id"] for p in rows])
         papers = [{**_brief(p), "terms": terms.get(p["arxiv_id"], [])} for p in rows]
-        out = {"total": total, "offset": offset, "papers": papers}
-        if offset + len(rows) < total:
+        out = {"count": len(papers), "papers": papers, "total": total, "offset": offset}
+        if not query and offset + len(rows) < total:
             out["next_offset"] = offset + len(rows)
             out["where"] = f"还有 {total - offset - len(rows)} 篇没回；再调 offset=… 续读"
         return out
 
     read_tool(
-        name="query_papers", description="按发布日期倒序列出库内论文（分页：每页最多 20，续读用 next_offset）；"
-                                        "可按关键词过滤。",
-        parameters={"limit": {"type": "integer", "description": "每页条数（默认 20，上限 20）",
-                               "default": 20},
-                    "offset": {"type": "integer", "description": "从第几条开始（续读用上次的 next_offset）",
-                               "default": 0},
-                    "term": {"type": "string",
-                             "description": "只看带这个关键词的论文；省略则全库"}},
-        required=["papers", "total"], execute=_query)
-
-    def _search(query: str = "", limit: int = 30) -> dict:
-        papers = repo.search(query, limit=int(limit))
-        terms = repo.terms_map([p["arxiv_id"] for p in papers])
-        out = [{**_brief(p), "terms": terms.get(p["arxiv_id"], [])} for p in papers]
-        return {"count": len(out), "papers": out}
-
-    read_tool(
-        name="search_papers", description="库内检索（标题 / 摘要 / 编号 / 关键词）。",
-        parameters={"query": {"type": "string", "default": ""},
-                    "limit": {"type": "integer", "default": 30}},
-        required=["papers", "count"], execute=_search)
+        name="find_papers",
+        description="找论文：给 query 就搜标题/摘要/编号/关键词/卡的五段；给 term 就只看带这个"
+                    "关键词的；都不给就按发布日倒序列出（每页最多 20，续读用 next_offset）。",
+        parameters={"query": {"type": "string", "description": "自由检索词；省略=不搜"},
+                    "term": {"type": "string", "description": "只看带这个关键词的论文"},
+                    "limit": {"type": "integer", "description": "每页条数（默认 20，上限 20）",
+                              "default": 20},
+                    "offset": {"type": "integer", "description": "从第几条开始（续读用 next_offset）",
+                               "default": 0}},
+        required=["papers", "count"], execute=_find)
 
     def _query_terms(q: str = "", limit: int = 50) -> dict:
         limit = max(1, min(int(limit), 200))
@@ -137,7 +130,8 @@ def build_tools(ctx: Context, software, *, policy=None, side: str = "ai") -> Too
         return {"count": len(terms), "terms": terms}
 
     read_tool(
-        name="query_terms", description="列出库里已有的关键词和篇数。**先查再打**，别给同一个概念造同义词。",
+        name="query_terms", description="列出库里已有的关键词、篇数和别名。**先查再打**；"
+                                        "确属同义词就用 alias_term 合并，别硬造新词。",
         parameters={"q": {"type": "string", "description": "按子串过滤；省略列全部"},
                     "limit": {"type": "integer", "description": "最多几条（默认 50，上限 200）",
                               "default": 50}},
@@ -160,7 +154,7 @@ def build_tools(ctx: Context, software, *, policy=None, side: str = "ai") -> Too
         if row is None:
             raise MechaError(f"{view['arxiv_id']} 还没有可读的 TXT 全文", kind="no_fulltext",
                              hint="用户明确要全文时再 fetch_fulltext(arxiv_id=…, kinds='pdf,html,txt')；"
-                                  "或把文件放进 data/inbox 后 attach_file")
+                                  "或把文件放进 data/inbox 后用 paper_file(action='attach')")
         raw = files_lib.FileStore(Path(settings.data_dir) / "files").read(row["sha256"])
         window = files_lib.text_window(raw.decode("utf-8", "replace"), offset, limit)
         return {"arxiv_id": view["arxiv_id"], **window,
@@ -181,20 +175,11 @@ def build_tools(ctx: Context, software, *, policy=None, side: str = "ai") -> Too
         execute=lambda top=12: {"profile": scoring.profile_view(repo, settings,
                                                                 top=int(top))})
 
-    read_tool(
-        name="query_drafts", description="列出草稿（可按 kind 过滤），带每页当前的默认草稿。",
-        parameters={"kind": {"type": "string", "default": ""}}, required=["drafts", "count"],
-        execute=lambda kind="": {
-            "count": len(repo.drafts(kind=kind)),
-            "drafts": [draft_lib.describe(d) for d in repo.drafts(kind=kind)],
-            "defaults": {"linear": repo.setting("page.linear.default", ""),
-                         "network": repo.setting("page.network.default", "")}})
-
     def _read_draft(ident: str = "") -> dict:
         draft = repo.draft(ident.strip() or None)
         if draft is None:
             raise MechaError(f"没有草稿 {ident!r}", kind="not_found",
-                             hint="先 query_drafts 看有哪些")
+                             hint="先 drafts() 看有哪些")
         ids = draft_lib.entry_ids(draft["kind"], draft["payload"])
         papers = repo.papers_by_ids(ids)
         cards = repo.cards_of(ids)
@@ -205,16 +190,31 @@ def build_tools(ctx: Context, software, *, policy=None, side: str = "ai") -> Too
             brief["card"] = cards.get(aid)
             brief["starred"] = bool(stars.get(aid))
             entries.append(brief)
-        return {"draft": {"id": draft["id"], "kind": draft["kind"], "title": draft["title"],
+        return {"count": len(entries),
+                "draft": {"id": draft["id"], "kind": draft["kind"], "title": draft["title"],
                           "revision": draft["revision"], "payload": draft["payload"],
                           "note": draft["note"], "created_at": draft["created_at"],
                           "updated_at": draft["updated_at"]},
                 "entries": entries}
 
+    def _drafts(ident: str = "", kind: str = "") -> dict:
+        if (ident or "").strip():
+            return _read_draft(ident)
+        drafts = repo.drafts(kind=kind)
+        return {"count": len(drafts),
+                "drafts": [draft_lib.describe(d) for d in drafts],
+                "defaults": {"linear": repo.setting("page.linear.default", ""),
+                             "network": repo.setting("page.network.default", "")}}
+
     read_tool(
-        name="read_draft", description="读一份草稿（省略 ident 取最近修改的），带论文卡与收藏态。",
-        parameters={"ident": {"type": "string", "default": ""}}, required=["draft", "entries"],
-        execute=_read_draft)
+        name="drafts",
+        description="给 ident 就读那一份（省略取最近修改，带卡与收藏态）；不给就列出草稿清单和"
+                    "每页默认。",
+        parameters={"ident": {"type": "string", "default": "",
+                              "description": "草稿 id 或标题；省略=列清单"},
+                    "kind": {"type": "string", "default": "",
+                             "description": "列清单时按 linear/network 过滤"}},
+        required=["count"], execute=_drafts)
 
     #: 窗口内最多评多少篇。**与 limit 无关**：候选面由时间窗决定，不由"要几条"决定。
     #: 旧写法用 `limit*4` 取最新的一小撮 ⇒ `days=6, limit=10` 只看 40 篇、
@@ -304,27 +304,37 @@ def build_tools(ctx: Context, software, *, policy=None, side: str = "ai") -> Too
         execute=lambda: {"days": sorted(repo.scanned_days()),
                          "count": len(repo.scanned_days())})
 
-    read_tool(
-        name="read_references", description="这一篇引了谁（按被引数降序，标出哪些在库里）。",
-        parameters={"arxiv_id": {"type": "string"}}, required=["references", "count"],
-        inputs=["arxiv_id"],
-        execute=lambda arxiv_id: {"count": len(repo.edges_from(arxiv_id)),
-                                  "references": repo.edges_from(arxiv_id)})
+    def _citation_graph(arxiv_id: str, direction: str = "out",
+                        related: bool = False, limit: int = 10) -> dict:
+        aid = (arxiv_id or "").strip()
+        if related:
+            items = repo.related(aid, limit=int(limit))
+            kind = "related"
+        else:
+            direction = (direction or "out").strip().lower()
+            if direction in ("out", "references", "cites"):
+                items = repo.edges_from(aid)
+                kind = "references"
+            elif direction in ("in", "citations", "cited_by"):
+                items = repo.edges_to(aid)
+                kind = "citations"
+            else:
+                raise MechaError(f"direction 只能是 out / in，收到 {direction!r}",
+                                 kind="bad_params",
+                                 hint="out=它引了谁；in=谁引了它；related=true 看共引")
+        return {"arxiv_id": aid, "kind": kind, "count": len(items), "items": items}
 
     read_tool(
-        name="read_citations", description="谁引用了这一篇（按被引数降序）。",
-        parameters={"arxiv_id": {"type": "string"}}, required=["citations", "count"],
-        inputs=["arxiv_id"],
-        execute=lambda arxiv_id: {"count": len(repo.edges_to(arxiv_id)),
-                                  "citations": repo.edges_to(arxiv_id)})
-
-    read_tool(
-        name="related_papers", description="共引相似：引用集交集最大的库内论文。",
-        parameters={"arxiv_id": {"type": "string"}, "limit": {"type": "integer", "default": 10}},
-        required=["related", "count"], inputs=["arxiv_id"],
-        execute=lambda arxiv_id, limit=10: {
-            "count": len(repo.related(arxiv_id, limit=int(limit))),
-            "related": repo.related(arxiv_id, limit=int(limit))})
+        name="citation_graph",
+        description="引文脉络：direction=out 看它引了谁，in 看谁引了它，related=true 看共引相似。",
+        parameters={"arxiv_id": {"type": "string"},
+                    "direction": {"type": "string", "default": "out",
+                                  "description": "out=参考文献 / in=被引用"},
+                    "related": {"type": "boolean", "default": False,
+                                "description": "true=共引相似，忽略 direction"},
+                    "limit": {"type": "integer", "default": 10,
+                              "description": "related 时最多几条"}},
+        required=["items", "count"], inputs=["arxiv_id"], execute=_citation_graph)
 
     read_tool(
         name="upstream_clusters",

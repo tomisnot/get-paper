@@ -41,16 +41,17 @@ def test_query_search_and_terms_counts(stack, paper):
     paper("2610.07004")
     stack.invoke("tag_paper", {"arxiv_id": a, "terms": "里德堡"}, side="ai")
 
-    page = stack.tools.execute("query_papers", {"term": "里德堡"})["value"]
+    page = stack.tools.execute("find_papers", {"term": "里德堡"})["value"]
     assert page["total"] == 1
     assert page["papers"][0]["arxiv_id"] == a
     assert "里德堡" in page["papers"][0]["terms"]
 
-    found = stack.tools.execute("search_papers", {"query": "里德堡"})["value"]
+    found = stack.tools.execute("find_papers", {"query": "里德堡"})["value"]
     assert any(item["arxiv_id"] == a for item in found["papers"])
 
     counts = stack.tools.execute("query_terms", {"q": "里德"})["value"]
-    assert counts["terms"] == [{"term": "里德堡", "papers": 1}]
+    assert counts["terms"][0]["term"] == "里德堡"
+    assert counts["terms"][0]["papers"] == 1
 
 
 def test_tagging_makes_profile_stale_and_recompute_uses_terms(stack, paper):

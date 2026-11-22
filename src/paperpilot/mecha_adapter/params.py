@@ -32,7 +32,7 @@ COMMON = {
     "title": "草稿名＝情景，例如「1019-1024」",
     "note": "一句话备注（渲染在标题下面）",
     "payload": "内容对象",
-    "draft_id": "草稿 id（query_drafts 可查；0＝不指定）",
+    "draft_id": "草稿 id（drafts() 可查；0＝不指定）",
     "dimension": "category / term / author",
     "key": "键名（该维度里的取值，如 quant-ph / rydberg）",
     "weight": "权重（正数；锚点不衰减、不参与重算）",

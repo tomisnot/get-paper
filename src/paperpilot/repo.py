@@ -268,11 +268,30 @@ class Repo:
             out.setdefault(row["arxiv_id"], []).append(row["term"])
         return out
 
+    @staticmethod
+    def _clean_term(value) -> str:
+        return " ".join(str(value or "").split()).strip()
+
+    def resolve_term(self, term: str) -> str:
+        """alias → canonical；没有登记就原样返回。"""
+        text = self._clean_term(term)
+        row = self.conn.execute(
+            "SELECT canonical FROM term_aliases WHERE alias=?", (text,)).fetchone()
+        return row["canonical"] if row else text
+
+    def aliases_map(self) -> dict[str, list[str]]:
+        rows = self.conn.execute(
+            "SELECT canonical, alias FROM term_aliases ORDER BY canonical, alias").fetchall()
+        out: dict[str, list[str]] = {}
+        for row in rows:
+            out.setdefault(row["canonical"], []).append(row["alias"])
+        return out
+
     def _insert_terms(self, paper_id: int, terms: Iterable[str], *,
                       source: str, added_at: str | None = None) -> list[str]:
         added = []
         for raw in terms or []:
-            term = " ".join(str(raw).split()).strip()
+            term = self.resolve_term(self._clean_term(raw))
             if not term:
                 continue
             cur = self.conn.execute(
@@ -282,6 +301,42 @@ class Repo:
             if cur.rowcount:
                 added.append(term)
         return added
+
+    @transactional
+    def add_term_aliases(self, canonical: str, aliases: Iterable[str]) -> dict:
+        """把 aliases 合并到 canonical：**先搬已有 paper_terms，再登记别名**。
+
+        搬的时候是 INSERT OR IGNORE canonical + DELETE alias，所以重复不会炸，
+        旧词的历史命中也不会丢（同一篇论文里 alias 和 canonical 都有时合成一条）。
+        """
+        target = self.resolve_term(self._clean_term(canonical))
+        if not target:
+            return {"canonical": "", "aliases": [], "moved": 0}
+        cleaned: list[str] = []
+        moved = 0
+        for raw in aliases or []:
+            alias = self._clean_term(raw)
+            if not alias or alias == target or alias in cleaned:
+                continue
+            cleaned.append(alias)
+            rows = self.conn.execute(
+                "SELECT paper_id, source, added_at FROM paper_terms WHERE term=?",
+                (alias,)).fetchall()
+            for row in rows:
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO paper_terms (paper_id, term, source, added_at)"
+                    " VALUES (?,?,?,?)",
+                    (row["paper_id"], target, row["source"], row["added_at"]))
+                self.conn.execute(
+                    "DELETE FROM paper_terms WHERE paper_id=? AND term=?",
+                    (row["paper_id"], alias))
+                moved += 1
+            self.conn.execute(
+                "INSERT INTO term_aliases (alias, canonical, created_at) VALUES (?,?,?)"
+                " ON CONFLICT(alias) DO UPDATE SET canonical=excluded.canonical",
+                (alias, target, db.now_iso()))
+        self.conn.commit()
+        return {"canonical": target, "aliases": cleaned, "moved": moved}
 
     @transactional
     def add_terms(self, arxiv_id: str, terms: Iterable[str], *,
@@ -300,7 +355,7 @@ class Repo:
             return []
         removed = []
         for raw in terms or []:
-            term = " ".join(str(raw).split()).strip()
+            term = self.resolve_term(self._clean_term(raw))
             if not term:
                 continue
             cur = self.conn.execute(
@@ -319,7 +374,9 @@ class Repo:
             args.append(f"%{q}%")
         sql += " GROUP BY term ORDER BY papers DESC, term LIMIT ?"
         args.append(int(limit))
-        return [{"term": row["term"], "papers": row["papers"]}
+        aliases = self.aliases_map()
+        return [{"term": row["term"], "papers": row["papers"],
+                 "aliases": aliases.get(row["term"], [])}
                 for row in self.conn.execute(sql, args).fetchall()]
 
     def papers_by_ids(self, arxiv_ids: Iterable[str]) -> dict[str, dict]:
@@ -332,6 +389,7 @@ class Repo:
         return {r["arxiv_id"]: self._paper_dict(r) for r in rows}
 
     def count_papers(self, term: str = "") -> int:
+        term = self.resolve_term(term) if term else ""
         if term:
             return self.conn.execute(
                 "SELECT COUNT(*) c FROM papers p JOIN paper_terms t ON t.paper_id=p.id"
@@ -340,6 +398,7 @@ class Repo:
 
     def list_papers(self, *, limit: int = 50, offset: int = 0,
                     term: str = "") -> list[dict]:
+        term = self.resolve_term(term) if term else ""
         if term:
             rows = self.conn.execute(
                 "SELECT p.* FROM papers p JOIN paper_terms t ON t.paper_id=p.id"
@@ -351,17 +410,31 @@ class Repo:
                 " LIMIT ? OFFSET ?", (int(limit), int(offset))).fetchall()
         return [self._paper_dict(r) for r in rows]
 
-    def search(self, query: str = "", *, limit: int = 50) -> list[dict]:
+    def search(self, query: str = "", *, term: str = "", limit: int = 50) -> list[dict]:
+        """库内检索：标题/摘要/编号/关键词/**卡片五段**（AI 的内容识别在这）。"""
         q = (query or "").strip()
+        term = self.resolve_term(term) if term else ""
         if not q:
-            return self.list_papers(limit=limit)
+            return self.list_papers(limit=limit, term=term)
         like = f"%{q}%"
-        rows = self.conn.execute(
-            "SELECT * FROM papers p WHERE p.title LIKE ? OR p.abstract LIKE ?"
-            " OR p.arxiv_id LIKE ? OR EXISTS (SELECT 1 FROM paper_terms t"
-            " WHERE t.paper_id=p.id AND t.term LIKE ?)"
-            " ORDER BY p.published_at DESC LIMIT ?",
-            (like, like, like, like, int(limit))).fetchall()
+        alias = self.resolve_term(q)
+        clauses = [
+            "p.title LIKE ?", "p.abstract LIKE ?", "p.arxiv_id LIKE ?",
+            "EXISTS (SELECT 1 FROM paper_terms t WHERE t.paper_id=p.id"
+            " AND (t.term LIKE ? OR t.term=?))",
+            "EXISTS (SELECT 1 FROM cards c WHERE c.paper_id=p.id AND ("
+            " c.tldr LIKE ? OR c.problem LIKE ? OR c.method LIKE ?"
+            " OR c.results LIKE ? OR c.novelty LIKE ?))",
+        ]
+        args: list = [like, like, like, like, alias, like, like, like, like, like]
+        sql = "SELECT * FROM papers p WHERE (" + " OR ".join(clauses) + ")"
+        if term:                          # 关键词是**过滤**，不是 OR 里的一个命中项
+            sql += (" AND EXISTS (SELECT 1 FROM paper_terms t2"
+                    " WHERE t2.paper_id=p.id AND t2.term=?)")
+            args.append(term)
+        sql += " ORDER BY p.published_at DESC LIMIT ?"
+        args.append(int(limit))
+        rows = self.conn.execute(sql, args).fetchall()
         return [self._paper_dict(r) for r in rows]
 
     def recent(self, *, days: float, limit: int = 500) -> list[dict]:

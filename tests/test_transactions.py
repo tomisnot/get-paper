@@ -6,7 +6,7 @@ import pytest
 
 
 @pytest.mark.parametrize("name,args,domain_op", [
-    ("star_paper", {"arxiv_id": "2610.00001"}, "star_paper"),
+    ("set_paper_state", {"arxiv_id": "2610.00001", "starred": True}, "set_paper_state"),
     ("write_linear", {"title": "pilot", "entries": [
         {"arxiv_id": "2610.00001", "why": "first"}]}, "write_linear"),
 ])
@@ -49,12 +49,12 @@ def test_committed_pilot_publishes_direct_domain_event_with_same_identity(stack,
     aid = paper()
     seen = []
     def observe(event):
-        if event.op == "star_paper":
+        if event.op == "set_paper_state":
             assert stack.repo.paper_view(aid)["reading"]["starred"] is True
             seen.append(event)
     stack.history.subscribe(observe)
     stack.history.subscribe(lambda event: 1 / 0)
-    receipt = stack.invoke_human("star_paper", arxiv_id=aid)
+    receipt = stack.invoke_human("set_paper_state", arxiv_id=aid, starred=True)
     assert receipt["is_error"] is False
     assert len(seen) == 1
     assert seen[0].operation_id == receipt["operation_id"]
@@ -86,16 +86,16 @@ def test_other_thread_cannot_commit_a_failed_pilot(stack, paper, monkeypatch):
     entered, release = threading.Event(), threading.Event()
     original = stack.repo.record
     def record(**kwargs):
-        if kwargs["op"] == "star_paper" and kwargs["target"] == first:
+        if kwargs["op"] == "set_paper_state" and kwargs["target"] == first:
             entered.set()
             assert release.wait(5)
             raise RuntimeError("failed first transaction")
         return original(**kwargs)
     monkeypatch.setattr(stack.repo, "record", record)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        failed = pool.submit(stack.invoke_human, "star_paper", arxiv_id=first)
+        failed = pool.submit(stack.invoke_human, "set_paper_state", arxiv_id=first, starred=True)
         assert entered.wait(5)
-        succeeded = pool.submit(stack.invoke_human, "star_paper", arxiv_id=second)
+        succeeded = pool.submit(stack.invoke_human, "set_paper_state", arxiv_id=second, starred=True)
         assert not succeeded.done()
         release.set()
         with pytest.raises(RuntimeError):
