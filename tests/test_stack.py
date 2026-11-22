@@ -381,3 +381,18 @@ def test_read_tools_report_stale_profile_without_rebuilding(stack, paper):
     assert not any(event["op"] == "profile.rebuilt" for event in stack.repo.events(limit=1000))
     stack.invoke("recompute_weights", {}, side="ai")
     assert stack.tools.execute("read_profile", {})["value"]["profile"]["stale"] is False
+
+
+def test_skip_paper_can_be_undone(stack, paper):
+    """skip_paper 可以取消；取消只清状态，不再补一条信号。"""
+    aid = paper("2610.04001")
+    first = stack.invoke("skip_paper", {"arxiv_id": aid}, side="ai")
+    assert not first["is_error"], first
+    assert first["value"]["skipped"] is True
+    assert stack.repo.paper_view(aid)["reading"]["skipped"] is True
+    before = len(stack.repo.events(op_prefix="signal:uninterested"))
+    second = stack.invoke("skip_paper", {"arxiv_id": aid, "skipped": False}, side="ai")
+    assert not second["is_error"], second
+    assert second["value"]["skipped"] is False
+    assert stack.repo.paper_view(aid)["reading"]["skipped"] is False
+    assert len(stack.repo.events(op_prefix="signal:uninterested")) == before

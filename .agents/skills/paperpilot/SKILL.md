@@ -200,6 +200,9 @@ set_config(key="half_life_days", value=45)
 `delete_draft`、`set_default_draft`、`sync_citations`、`sync_cited_by`、`set_config`，
 加上上面「抓取」那三个。
 
+> `skip_paper(skipped=false)` 可以取消「不感兴趣」；标记时记的那条负向信号留在账本里（只追加），
+> 取消不会自动抵消它——要抵消就靠后续真实的 star / download 行为。
+>
 > `mark_read` 还在（AI 可以标已读），但**面板上已经没有这个按钮**：
 > 实测旧版近一个月零点击，且 `view`/`outbound`/`download` 三个自动埋点已经覆盖了
 > "读没读"这件事。别指望用户去维护已读状态。

@@ -411,10 +411,16 @@ def build_commands(ctx: Context, software) -> list[str]:
     def mark_read(arxiv_id: str, read: bool = True) -> CommandResult:
         return _state(arxiv_id, "read", read, "mark_read")
 
-    def skip_paper(arxiv_id: str) -> CommandResult:
-        result = _state(arxiv_id, "skipped", True, "skip_paper")
-        repo.record(op="signal:uninterested", target=base_id(arxiv_id), actor=_actor(),
-                    after={"weight": settings.signal_weights["uninterested"]})
+    def skip_paper(arxiv_id: str, skipped: bool = True) -> CommandResult:
+        """标记 / 取消「不感兴趣」。
+
+        只有**标记**时记一条负向信号；取消只清状态、不补信号——账本只追加，
+        多出来的「补一条正向」是编数据。要抵消那一下，用 star / download 等真实行为。
+        """
+        result = _state(arxiv_id, "skipped", skipped, "skip_paper")
+        if skipped:
+            repo.record(op="signal:uninterested", target=base_id(arxiv_id), actor=_actor(),
+                        after={"weight": settings.signal_weights["uninterested"]})
         return result
 
     register(define_command(
@@ -436,8 +442,12 @@ def build_commands(ctx: Context, software) -> list[str]:
 
     register(define_command(
         name="skip_paper", scope=("library",), side_effect=True,
-        description="标记不感兴趣（同时记一条负向信号）。",
-        parameters=_schema({"arxiv_id": _ID}, ["arxiv_id"]),
+        description="标记 / 取消「不感兴趣」。标记时同时记一条负向信号；"
+                    "取消只清状态，不补信号。",
+        parameters=_schema({"arxiv_id": _ID,
+                            "skipped": {"type": "boolean",
+                                        "description": "True=标记不感兴趣；False=取消标记"}},
+                           ["arxiv_id"]),
         output_schema=_out({"arxiv_id": {"type": "string"}, "skipped": {"type": "boolean"}},
                               ["arxiv_id", "skipped"]),
     ), skip_paper)
