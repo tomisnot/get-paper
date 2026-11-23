@@ -396,3 +396,9 @@ def test_set_paper_state_can_undo_skip(stack, paper):
     assert second["value"]["skipped"] is False
     assert stack.repo.paper_view(aid)["reading"]["skipped"] is False
     assert len(stack.repo.events(op_prefix="signal:uninterested")) == before
+
+def test_read_skill_exposes_document(stack):
+    result = stack.tools.execute("read_skill", {})
+    assert not result["is_error"], result
+    assert "工具表" in result["value"]["skill"]
+    assert result["value"]["chars"] > 1000

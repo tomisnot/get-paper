@@ -3,7 +3,7 @@ name: paperpilot
 description: >-
   PaperPilot（新架构）操作纪律。当需要抓 arXiv 入库、按兴趣画像排序、读论文摘要写卡、
   把结果写成「草稿」给 Web 看、查引文脉络、抽样打破信息茧房、调画像或配置时读它。
-  含开工前四样、五个工作流、34 个工具的分组与回执读法、写权与作用域、以及十条常见误区。
+  含开工前四样、五个工作流、35 个工具的分组与回执读法、写权与作用域、以及十条常见误区。
 ---
 
 # PaperPilot 操作纪律（AI 面）
@@ -166,7 +166,7 @@ set_config(key="half_life_days", value=45)
 
 **它只报不拦**——但你要把前三项当红灯看。
 
-## 4. 工具表（34 个）
+## 4. 工具表（35 个）
 
 ### 抓取（5）
 | 工具 | 用途 |
@@ -183,9 +183,10 @@ set_config(key="half_life_days", value=45)
 > 全文默认**配图**：`paper_files` 里 `kind=image, seq=N`，`read_paper.files` 带本地 `path`；
 > 图也可单独用 `fetch_figures` 补。
 
-### 读（15）
+### 读（16）
 | 工具 | 用途 |
 |---|---|
+| `read_skill()` | 读这份 SKILL.md 全文；第一次接 GP 先读它 |
 | `read_status()` | 库规模、卡数、收藏、草稿、边、扫描天数 |
 | `find_papers(query?, term?, limit, offset)` | 找论文：query 搜标题/摘要/编号/关键词/**卡的五段**；term 只看带这个词的；都不给就按发布日列 |
 | `query_terms(q, limit)` | 已有词、篇数、别名；打标签前先查 |
@@ -219,7 +220,7 @@ set_config(key="half_life_days", value=45)
 > `paper_file` 只管用户自己放进来的文件（`data/inbox/`）；抓 arXiv 全文是 `fetch_fulltext`。
 > `draft_admin` 管改名/删除/设默认；写内容仍是 `write_linear` / `write_network`。
 
-合计：15 读 + 19 写 = 34。
+合计：16 读 + 19 写 = 35。
 ## 5. 回执与错误
 
 - **成功**：直接是 JSON 对象（`{"papers": …, "count": …}`）。

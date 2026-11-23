@@ -24,8 +24,13 @@ from .commands import input_basis
 from .limits import KEEP, cap, with_cap
 from .params import describe
 
+#: 仓库里的完整操作纪律；MCP 没有 resources，用 read_skill() 按需取。
+SKILL_PATH = (Path(__file__).resolve().parents[3]
+              / ".agents" / "skills" / "paperpilot" / "SKILL.md")
+
 INSTRUCTIONS = (
     "PaperPilot 论文台账。代码只记账（论文、兴趣画像、扫描账），结果由你写成草稿。\n"
+    "第一次用先 read_skill()：完整操作纪律（开工前四样、工作流、35 个工具、写权、误区）。\n"
     "\n"
     "## 怎么干\n"
     "1. 人说要什么 → 挑能力：fetch_papers（分类×日历全量扫）/ fetch_query（短语扫）/ "
@@ -136,6 +141,20 @@ def build_tools(ctx: Context, software, *, policy=None, side: str = "ai") -> Too
                     "limit": {"type": "integer", "description": "最多几条（默认 50，上限 200）",
                               "default": 50}},
         required=["terms", "count"], execute=_query_terms)
+
+
+    def _read_skill() -> dict:
+        if not SKILL_PATH.is_file():
+            raise MechaError("SKILL.md 不在仓库里", kind="not_found",
+                             hint=f"预期路径：{SKILL_PATH}")
+        text = SKILL_PATH.read_text(encoding="utf-8")
+        return {"skill": text, "chars": len(text), "path": str(SKILL_PATH)}
+
+    read_tool(
+        name="read_skill",
+        description="读 PaperPilot 的完整操作纪律（SKILL.md 全文）：开工前四样、五个工作流、"
+                    "35 个工具的分组、写权与作用域、十条误区。第一次用 GP 先读它。",
+        parameters={}, required=["skill"], execute=_read_skill)
 
     def _read_paper(arxiv_id: str) -> dict:
         view = _require_paper(arxiv_id)
