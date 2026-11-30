@@ -210,7 +210,6 @@
   function show(id, ev) {
     var html = render(id);
     if (!html) return;
-    if (!peek.innerHTML) peek.innerHTML = html;
     peek.innerHTML = html;
     peek.hidden = false;
     place(ev);
@@ -218,27 +217,18 @@
 
   function hide() { current = null; peek.hidden = true; }
 
-  wrap.addEventListener('pointerover', function (ev) {
-    var link = ev.target.closest && ev.target.closest('a[data-paper]');
-    if (!link) return;
+  // 直接绑在每个论文节点上：SVG 里的事件委托容易踩 closest 的边界，
+  // 逐节点绑最直白——鼠标进节点就显示，离开就收。
+  [].forEach.call(document.querySelectorAll('a[data-paper]'), function (link) {
     var id = link.getAttribute('data-paper');
-    current = id;
-    show(id, ev);
-  });
-
-  wrap.addEventListener('pointermove', function (ev) {
-    if (peek.hidden || !current) return;
-    var link = ev.target.closest && ev.target.closest('a[data-paper]');
-    if (!link || link.getAttribute('data-paper') !== current) { hide(); return; }
-    place(ev);
-  });
-
-  wrap.addEventListener('pointerout', function (ev) {
-    var link = ev.target.closest && ev.target.closest('a[data-paper]');
-    if (!link) return;
-    var to = ev.relatedTarget;
-    if (to && to.closest && to.closest('a[data-paper]')) return;  // 节点之间移动不闪
-    hide();
+    link.addEventListener('pointerenter', function (ev) {
+      current = id;
+      show(id, ev);
+    });
+    link.addEventListener('pointermove', function (ev) {
+      if (current === id) place(ev);
+    });
+    link.addEventListener('pointerleave', function () { if (current === id) hide(); });
   });
 
   // 滚轮缩放/拖动平移时浮窗会飘在原处 ⇒ 一律收起（它跟的是指针，不是节点）

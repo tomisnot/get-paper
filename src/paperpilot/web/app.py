@@ -96,6 +96,19 @@ def _md(text) -> Markup:
     return Markup(html)
 
 
+def _asset_version() -> str:
+    """静态资源的缓存戳：按 app.css 的 mtime 现算。
+
+    以前这里是写死的字符串，于是"改了 CSS 但页面还是旧的"成了反复踩的坑
+    （新加的样式整个不生效，看起来像功能没做）。版本必须跟着文件变。
+    """
+    path = HERE / "static" / "app.css"
+    try:
+        return str(path.stat().st_mtime_ns)[-8:]
+    except OSError:
+        return "0"
+
+
 def _previews(repo, ids: list[str]) -> dict[str, dict]:
     """网络页悬停浮窗的数据：标题、一句话、关键词、日期与分类。
 
@@ -137,6 +150,7 @@ def create_app(stack: Stack) -> FastAPI:
     TEMPLATES.env.filters["md"] = _md
     TEMPLATES.env.filters["tex"] = _tex
     TEMPLATES.env.filters["short"] = _short
+    TEMPLATES.env.globals["asset_v"] = _asset_version
 
     repo, settings = stack.repo, stack.settings
 
