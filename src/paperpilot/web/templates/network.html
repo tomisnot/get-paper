@@ -182,19 +182,19 @@
     });
   }
 
+  var SECTIONS = [['problem', '问题'], ['method', '方法'], ['results', '结论'], ['novelty', '贡献']];
+
   function render(id) {
     var p = DATA[id];
     if (!p) return null;
     var html = '<div class="peek-title">' + esc(p.title) + '</div>';
+    if (!p.has_card) return html + '<div class="peek-empty">还没建卡 · 只有元数据</div>';
     if (p.tldr) html += '<div class="peek-tldr">' + esc(p.tldr) + '</div>';
-    else html += '<div class="peek-tldr muted">还没建卡 · 只有元数据</div>';
-    if (p.terms && p.terms.length) {
-      html += '<div class="peek-terms">';
-      p.terms.forEach(function (t) { html += '<span>' + esc(t) + '</span>'; });
-      html += '</div>';
-    }
-    var meta = [p.published, p.category].filter(Boolean).join(' · ');
-    if (meta) html += '<div class="peek-meta">' + esc(meta) + '</div>';
+    SECTIONS.forEach(function (pair) {
+      var text = p[pair[0]];
+      if (!text) return;
+      html += '<div class="peek-row"><b>' + pair[1] + '</b>' + esc(text) + '</div>';
+    });
     return html;
   }
 

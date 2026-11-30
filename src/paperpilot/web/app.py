@@ -110,16 +110,15 @@ def _asset_version() -> str:
 
 
 def _previews(repo, ids: list[str]) -> dict[str, dict]:
-    """网络页悬停浮窗的数据：标题、一句话、关键词、日期与分类。
+    """网络页悬停浮窗的数据：标题 + 卡里那几段 AI 写的描述。
 
-    只读、只够小卡用——**不放摘要与方法段落**：那会把一次悬停变成一次阅读，
-    而且页面要跟着变大。没有卡的论文也给一条，让人知道"这篇还没卡"。
+    **只放卡的五段**（别再塞关键词、日期、分类——浮窗是"这篇在讲什么"，
+    不是书目条目）。没有卡的论文也给一条，让人知道"这篇还没卡"。
     """
     if not ids:
         return {}
     papers = repo.papers_by_ids(ids)
     cards = repo.cards_of(ids)
-    terms = repo.terms_map(ids)
     out: dict[str, dict] = {}
     for arxiv_id in dict.fromkeys(ids):
         paper = papers.get(arxiv_id) or {}
@@ -127,9 +126,10 @@ def _previews(repo, ids: list[str]) -> dict[str, dict]:
         out[arxiv_id] = {
             "title": (paper.get("title") or arxiv_id).strip(),
             "tldr": (card.get("tldr") or "").strip(),
-            "terms": list(terms.get(arxiv_id) or [])[:6],
-            "published": (paper.get("published_at") or "")[:10],
-            "category": paper.get("primary_category") or "",
+            "problem": (card.get("problem") or "").strip(),
+            "method": (card.get("method") or "").strip(),
+            "results": (card.get("results") or "").strip(),
+            "novelty": (card.get("novelty") or "").strip(),
             "has_card": bool(card),
         }
     return out

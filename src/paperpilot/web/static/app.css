@@ -202,8 +202,8 @@ input[type="number"] { width: 110px; }
 .peek {
   position: fixed;
   z-index: 40;
-  width: 264px;
-  max-height: 220px;
+  width: 286px;
+  max-height: 300px;
   overflow: hidden;
   padding: 9px 11px;
   border: 1px solid var(--line);
@@ -214,18 +214,17 @@ input[type="number"] { width: 110px; }
   line-height: 1.5;
   pointer-events: none;
 }
-.peek-title { font-weight: 600; font-size: 12.5px; margin-bottom: 4px; }
-.peek-tldr { color: #334155; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
-.peek-terms { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
-.peek-terms span {
-  font-size: 10.5px;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: #eef2f7;
-  color: #475569;
-  white-space: nowrap;
+.peek-title { font-weight: 600; font-size: 12.5px; margin-bottom: 5px; }
+.peek-tldr {
+  color: #0f172a;
+  font-weight: 500;
+  margin-bottom: 5px;
+  display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden;
 }
-.peek-meta { color: var(--muted); font-size: 11px; margin-top: 6px; }
+.peek-row { color: #334155; margin-top: 3px; display: -webkit-box;
+            -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.peek-row b { color: var(--muted); font-weight: 600; margin-right: 5px; }
+.peek-empty { color: var(--muted); }
 
 /* 全文配图 */
 .figures { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; margin-top: 12px; }

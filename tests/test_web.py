@@ -112,7 +112,8 @@ def test_draft_rename_uses_expected_revision(client, ctx):
 def test_network_nodes_carry_hover_preview(stack, ctx, paper):
     """网络页的论文节点带 data-paper，页面里嵌着只读预览数据（标题+一句话+关键词）。"""
     aid = paper("2610.09501")
-    ctx.repo.write_card(aid, {"tldr": "一句话总括用于浮窗", "terms": ["Rydberg", "XY模型"]})
+    ctx.repo.write_card(aid, {"tldr": "一句话总括用于浮窗", "method": "浮窗要显示方法",
+                              "terms": ["Rydberg"]})
     ctx.repo.save_draft(kind="network", title="悬停稿", note="",
                         payload={"nodes": [{"id": "a", "arxiv_id": aid, "label": "net node"}],
                                  "edges": []})
@@ -133,5 +134,8 @@ def test_network_nodes_carry_hover_preview(stack, ctx, paper):
     previews = _json.loads(match.group(1))
     assert aid in previews
     assert previews[aid]["tldr"] == "一句话总括用于浮窗"
-    assert previews[aid]["terms"] == ["Rydberg", "XY模型"]
     assert previews[aid]["has_card"] is True
+    # 浮窗只放卡里的描述文字：不留关键词、日期、分类（它们是书目条目，不是内容）
+    assert "terms" not in previews[aid]
+    assert "published" not in previews[aid]
+    assert "category" not in previews[aid]
