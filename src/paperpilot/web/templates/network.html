@@ -49,7 +49,7 @@
           {% if edge.label %}<text class="edgelabel" x="{{ edge.lx }}" y="{{ edge.ly }}">{{ edge.label }}</text>{% endif %}
         {% endfor %}
         {% for node in graph.nodes %}
-          {% if node.link %}<a href="{{ node.link }}?next=/network">{% else %}<g>{% endif %}
+          {% if node.link %}<a href="{{ node.link }}?next=/network"{% if node.arxiv_id %} data-paper="{{ node.arxiv_id }}"{% endif %}>{% else %}<g>{% endif %}
             {% if node.shape in ["plaintext", "none"] %}
             {% elif node.shape in ["ellipse", "circle", "oval"] %}
               <ellipse cx="{{ node.x }}" cy="{{ node.y }}" rx="{{ node.w / 2 }}" ry="{{ node.h / 2 }}"
@@ -69,6 +69,7 @@
         {% endfor %}
       </svg>
     </div>
+    <div class="peek" id="peek" hidden></div>
   </div>
 </div>
 <script>
@@ -163,6 +164,87 @@
 
   requestAnimationFrame(fit);
   window.addEventListener('resize', function () { if (!touched) fit(); });
+})();
+
+/* 悬停预览：鼠标停到能点的论文节点上，旁边冒出张小卡（只读，没有按钮）。
+   浮窗用 fixed + 跟随指针，是为了跟 <svg> 的缩放/平移解耦——
+   节点在画布里的坐标随 transform 变，屏幕坐标却不用换算。 */
+(function () {
+  var peek = document.getElementById('peek');
+  var wrap = document.getElementById('gwrap');
+  if (!peek || !wrap) return;
+  var DATA = {{ graph.previews | tojson }};
+  var current = null;
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  function render(id) {
+    var p = DATA[id];
+    if (!p) return null;
+    var html = '<div class="peek-title">' + esc(p.title) + '</div>';
+    if (p.tldr) html += '<div class="peek-tldr">' + esc(p.tldr) + '</div>';
+    else html += '<div class="peek-tldr muted">还没建卡 · 只有元数据</div>';
+    if (p.terms && p.terms.length) {
+      html += '<div class="peek-terms">';
+      p.terms.forEach(function (t) { html += '<span>' + esc(t) + '</span>'; });
+      html += '</div>';
+    }
+    var meta = [p.published, p.category].filter(Boolean).join(' · ');
+    if (meta) html += '<div class="peek-meta">' + esc(meta) + '</div>';
+    return html;
+  }
+
+  function place(ev) {
+    var pad = 14, w = peek.offsetWidth, h = peek.offsetHeight;
+    var x = ev.clientX + pad, y = ev.clientY + pad;
+    if (x + w + 8 > window.innerWidth) x = ev.clientX - w - pad;
+    if (y + h + 8 > window.innerHeight) y = ev.clientY - h - pad;
+    peek.style.left = Math.max(6, x) + 'px';
+    peek.style.top = Math.max(6, y) + 'px';
+  }
+
+  function show(id, ev) {
+    var html = render(id);
+    if (!html) return;
+    if (!peek.innerHTML) peek.innerHTML = html;
+    peek.innerHTML = html;
+    peek.hidden = false;
+    place(ev);
+  }
+
+  function hide() { current = null; peek.hidden = true; }
+
+  wrap.addEventListener('pointerover', function (ev) {
+    var link = ev.target.closest && ev.target.closest('a[data-paper]');
+    if (!link) return;
+    var id = link.getAttribute('data-paper');
+    current = id;
+    show(id, ev);
+  });
+
+  wrap.addEventListener('pointermove', function (ev) {
+    if (peek.hidden || !current) return;
+    var link = ev.target.closest && ev.target.closest('a[data-paper]');
+    if (!link || link.getAttribute('data-paper') !== current) { hide(); return; }
+    place(ev);
+  });
+
+  wrap.addEventListener('pointerout', function (ev) {
+    var link = ev.target.closest && ev.target.closest('a[data-paper]');
+    if (!link) return;
+    var to = ev.relatedTarget;
+    if (to && to.closest && to.closest('a[data-paper]')) return;  // 节点之间移动不闪
+    hide();
+  });
+
+  // 滚轮缩放/拖动平移时浮窗会飘在原处 ⇒ 一律收起（它跟的是指针，不是节点）
+  wrap.addEventListener('wheel', hide, { passive: true });
+  wrap.addEventListener('pointerdown', hide);
+  window.addEventListener('blur', hide);
 })();
 </script>
 {% endif %}

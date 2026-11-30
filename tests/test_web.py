@@ -108,3 +108,30 @@ def test_draft_rename_uses_expected_revision(client, ctx):
     assert stale.status_code == 303
     assert "已被改动" in unquote(stale.headers["location"])
     assert ctx.repo.draft(draft_id)["title"] == "改名成功"
+
+def test_network_nodes_carry_hover_preview(stack, ctx, paper):
+    """网络页的论文节点带 data-paper，页面里嵌着只读预览数据（标题+一句话+关键词）。"""
+    aid = paper("2610.09501")
+    ctx.repo.write_card(aid, {"tldr": "一句话总括用于浮窗", "terms": ["Rydberg", "XY模型"]})
+    ctx.repo.save_draft(kind="network", title="悬停稿", note="",
+                        payload={"nodes": [{"id": "a", "arxiv_id": aid, "label": "net node"}],
+                                 "edges": []})
+
+    from paperpilot.web import create_app
+    from fastapi.testclient import TestClient
+    client = TestClient(create_app(stack))
+    page = client.get("/network")
+    assert page.status_code == 200
+    assert f'data-paper="{aid}"' in page.text
+    assert 'id="peek"' in page.text
+
+    # 预览数据以 tojson 嵌入（中文会被转义成 \uXXXX），所以解析后再断言
+    import json as _json
+    import re as _re
+    match = _re.search(r"var DATA = (\{.*?\});\n", page.text, _re.S)
+    assert match, "页面里没有预览数据"
+    previews = _json.loads(match.group(1))
+    assert aid in previews
+    assert previews[aid]["tldr"] == "一句话总括用于浮窗"
+    assert previews[aid]["terms"] == ["Rydberg", "XY模型"]
+    assert previews[aid]["has_card"] is True

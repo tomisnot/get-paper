@@ -96,6 +96,32 @@ def _md(text) -> Markup:
     return Markup(html)
 
 
+def _previews(repo, ids: list[str]) -> dict[str, dict]:
+    """网络页悬停浮窗的数据：标题、一句话、关键词、日期与分类。
+
+    只读、只够小卡用——**不放摘要与方法段落**：那会把一次悬停变成一次阅读，
+    而且页面要跟着变大。没有卡的论文也给一条，让人知道"这篇还没卡"。
+    """
+    if not ids:
+        return {}
+    papers = repo.papers_by_ids(ids)
+    cards = repo.cards_of(ids)
+    terms = repo.terms_map(ids)
+    out: dict[str, dict] = {}
+    for arxiv_id in dict.fromkeys(ids):
+        paper = papers.get(arxiv_id) or {}
+        card = cards.get(arxiv_id) or {}
+        out[arxiv_id] = {
+            "title": (paper.get("title") or arxiv_id).strip(),
+            "tldr": (card.get("tldr") or "").strip(),
+            "terms": list(terms.get(arxiv_id) or [])[:6],
+            "published": (paper.get("published_at") or "")[:10],
+            "category": paper.get("primary_category") or "",
+            "has_card": bool(card),
+        }
+    return out
+
+
 def _short(value, limit: int = 160) -> str:
     """把事件里的 before/after 压成一行：表格里要看得出"改了什么"，又不吃掉版面。"""
     if value is None:
@@ -220,7 +246,8 @@ def create_app(stack: Stack) -> FastAPI:
     @app.get("/network", response_class=HTMLResponse)
     def network(request: Request, draft: int | None = None):
         current = page_draft("network", draft)
-        graph = _layout(current) if current else {"nodes": [], "edges": [], "width": 0,
+        graph = _layout(current, repo) if current else {"nodes": [], "edges": [],
+                                                          "previews": {}, "width": 0,
                                                   "height": 0}
         return render(request, "network.html", draft=current, graph=graph,
                       sidebar=sidebar("network", current),
@@ -482,7 +509,7 @@ def _nav(request: Request) -> list[dict]:
     return [{"href": href, "label": label, "active": path == href} for href, label in pages]
 
 
-def _layout(draft: dict) -> dict:
+def _layout(draft: dict, repo) -> dict:
     """草稿 → 画布几何：**谁画在哪交给 dot**，页面只管样式与跳转。
 
     以前这里手排网格（层=列、组内按 id 排），于是"想到的关系"被压成一排排点，
@@ -528,5 +555,8 @@ def _layout(draft: dict) -> dict:
         frames.append({"id": group.id, "label": group.label,
                        "x0": round(x0), "y0": round(y0), "x1": round(x1), "y1": round(y1),
                        "fill": canvas.fill_of(group), "color": group.color})
+    # 悬停预览：只给"能点的论文节点"，且只取够填一张小卡的量（别把正文塞进页面）。
+    ids = [n["arxiv_id"] for n in out_nodes if n["arxiv_id"]]
     return {"nodes": out_nodes, "edges": out_edges, "frames": frames,
+            "previews": _previews(repo, ids),
             "width": round(geo["width"]), "height": round(geo["height"]), "error": ""}
